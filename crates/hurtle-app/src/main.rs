@@ -74,6 +74,7 @@ fn main() -> anyhow::Result<()> {
         println!("hurtle {}", hurtle_core::build_info());
         return Ok(());
     }
+    let background = std::env::args().any(|a| a == hurtle_core::autostart::BACKGROUND_ARG);
     let urls: Vec<AddRequest> = std::env::args()
         .skip(1)
         .filter_map(|a| request_for(&a))
@@ -84,7 +85,10 @@ fn main() -> anyhow::Result<()> {
         for req in &urls {
             ipc::send(&ipc::IpcRequest::Add(req.clone()))?;
         }
-        ipc::send(&ipc::IpcRequest::Show)?;
+        // Started at sign-in while already running: nothing to show.
+        if !background {
+            ipc::send(&ipc::IpcRequest::Show)?;
+        }
         return Ok(());
     }
 
@@ -92,6 +96,8 @@ fn main() -> anyhow::Result<()> {
     hurtle_core::nmh::ensure_registered();
     // Offer Hurtle for magnet links and .torrent files (never takes over the default).
     hurtle_core::assoc::ensure_registered();
+    // Keep "start at sign-in" pointing at this copy after a move.
+    hurtle_core::autostart::refresh();
 
     let engine = Arc::new(Engine::new()?);
     let flags = Arc::new(tray::Flags {
@@ -180,8 +186,12 @@ fn main() -> anyhow::Result<()> {
         if has_tray {
             cx.set_quit_mode(QuitMode::Explicit);
         }
-        open_main_window(&engine, !has_tray, cx);
-        cx.activate(true);
+        // Started at sign-in: stay in the tray. Without a tray there would be
+        // no way back to the window, so open it anyway.
+        if !(background && has_tray) {
+            open_main_window(&engine, !has_tray, cx);
+            cx.activate(true);
+        }
 
         // Tray / IPC requests: raise or reopen the window, or quit.
         let engine = engine.clone();

@@ -12,6 +12,12 @@
 # extension/dist/hurtle-firefox-<version>.xpi, which installs permanently.
 # It doesn't wait for AMO's approval past ~90s: `mise run ext:fetch-signed
 # <version>` picks the xpi up later. HURTLE_SIGN=0 skips signing.
+#
+# When the checkout is a published release (its v<version> tag, with nothing
+# that goes into the build changed since, committed or not), the release's
+# own binaries and extension are downloaded (gh, SHA-256 checked) instead:
+# no build, and no AMO submission of an add-on that is already signed.
+# HURTLE_BUILD=1 builds anyway.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 prefix=${PREFIX:-$HOME/.local}
@@ -31,13 +37,80 @@ for dep in yt-dlp ffmpeg deno; do
   command -v "$dep" >/dev/null || echo "note: $dep not found; Hurtle fetches it on the first video download (or: pacman -S $dep)"
 done
 
-echo "==> building (release)"
-cargo build --release --manifest-path "$root/Cargo.toml" -p hurtle-app -p hurtle-host -p hurtle-cli
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
+tag=v$version
+# What goes into the binaries and the extension. Docs, workflows, packaging
+# and these scripts can change after a release without making it stale.
+build_paths=(. ':(exclude)docs' ':(exclude)*.md' ':(exclude).github' ':(exclude)packaging' ':(exclude)scripts')
+
+# Is this checkout the published release? Says why not, returns 1.
+release_matches() {
+  [[ ${HURTLE_BUILD:-0} != 1 ]] || return 1
+  [[ $(uname -s) == Linux ]] || return 1
+  case $(uname -m) in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) return 1 ;;
+  esac
+  command -v gh >/dev/null || { echo "note: gh not found, building from source"; return 1; }
+  local at
+  at=$(git -C "$root" rev-parse -q --verify "$tag^{commit}") || return 1
+  if ! git -C "$root" diff --quiet "$tag" -- "${build_paths[@]}" ||
+    [[ -n $(git -C "$root" ls-files --others --exclude-standard -- "${build_paths[@]}") ]]; then
+    echo "==> changes since $tag: building from source"
+    return 1
+  fi
+  # The published release was built from this same commit.
+  if [[ $(cd "$root" && gh api "repos/{owner}/{repo}/commits/$tag" -q .sha 2>/dev/null) != "$at" ]]; then
+    echo "==> $tag isn't published (or was built from another commit): building from source"
+    return 1
+  fi
+}
+
+# Download the release's files for this machine into $release, each checked
+# against its SHA256SUMS.txt, and unpack the binaries.
+fetch_release() {
+  release=$(mktemp -d)
+  local tarball=hurtle-$version-linux-$arch.tar.gz f
+  echo "==> $tag is published and nothing changed since: downloading it instead of building"
+  (cd "$root" && gh release download "$tag" -D "$release" -p SHA256SUMS.txt -p "$tarball" \
+    -p "hurtle-chrome-$version.zip" -p "hurtle-firefox-$version.zip" \
+    -p "hurtle-firefox-$version-unsigned.xpi") || return 1
+  # Only there when AMO signed it.
+  (cd "$root" && gh release download "$tag" -D "$release" -p "hurtle-firefox-$version.xpi" 2>/dev/null) || true
+  for f in "$release"/*; do
+    f=${f##*/}
+    [[ $f == SHA256SUMS.txt ]] && continue
+    grep -E "^[0-9a-f]{64}  $f\$" "$release/SHA256SUMS.txt" | (cd "$release" && sha256sum -c --quiet --strict -) || {
+      echo "error: $f doesn't match the release's SHA256SUMS.txt" >&2
+      return 1
+    }
+  done
+  tar -C "$release" -xzf "$release/$tarball"
+}
+
+release=""
+if release_matches; then
+  if ! fetch_release; then
+    echo "warning: downloading $tag failed, building from source" >&2
+    rm -rf "$release"
+    release=""
+  fi
+fi
+[[ -z $release ]] || trap 'rm -rf "$release"' EXIT
+
+if [[ -n $release ]]; then
+  bindir=$release/hurtle-$version-linux-$arch
+else
+  echo "==> building (release)"
+  cargo build --release --manifest-path "$root/Cargo.toml" -p hurtle-app -p hurtle-host -p hurtle-cli
+  bindir=$root/target/release
+fi
 
 echo "==> installing binaries to $bin"
 mkdir -p "$bin"
 for b in hurtle hurtle-host hurtle-cli; do
-  install -m 755 "$root/target/release/$b" "$bin/$b"
+  install -m 755 "$bindir/$b" "$bin/$b"
 done
 
 # Hurtle was called Surge until 0.2: remove the old install. The data dir is
@@ -68,36 +141,64 @@ DESKTOP
 echo "==> registering native-messaging host"
 "$bin/hurtle-host" --register | sed 's/^/    /'
 
-"$root/extension/build.sh"
-
-# Only the two AMO keys are read from .env.local, not the whole file.
-if [[ -f $root/.env.local ]]; then
-  for var in AMO_JWT_ISSUER AMO_JWT_SECRET; do
-    [[ -n ${!var:-} ]] && continue
-    val=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\+\)\?$var=//p" "$root/.env.local" | tail -1)
-    val=${val%\"}; val=${val#\"}; val=${val%\'}; val=${val#\'}
-    [[ -n $val ]] && export "$var=$val"
-  done
-fi
-signed=""
-pending=""
-if [[ ${HURTLE_SIGN:-1} != 0 && -n ${AMO_JWT_ISSUER:-} && -n ${AMO_JWT_SECRET:-} ]]; then
-  ver=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$root/extension/dist/firefox/manifest.json")
-  echo "==> submitting the Firefox add-on $ver to AMO for signing (unlisted)"
-  rm -rf "$root/extension/dist/signed"
-  # Don't block on AMO's approval: upload, check for a minute and a half, move on.
-  # A re-run in the same quarter hour resubmits the same version, which AMO
-  # refuses; the check below still finds the earlier upload.
-  mise run ext:submit || echo "warning: upload failed (already submitted?)" >&2
-  rm -rf "$root/extension/dist/signed"
-  for _ in 1 2 3 4 5 6; do
-    sleep 15
-    if "$root/scripts/amo-signed.py" "$ver" >/dev/null; then
-      signed="$root/extension/dist/hurtle-firefox-$ver.xpi"
-      break
+# The release's extension, unpacked into dist/{chrome,firefox} the way
+# build.sh does it: swapped in whole, since browsers load those folders.
+install_release_extension() {
+  local dist=$root/extension/dist t
+  mkdir -p "$dist/.release"
+  for t in chrome firefox; do
+    rm -rf "$dist/.release/$t"
+    python3 -I -m zipfile -e "$release/hurtle-$t-$version.zip" "$dist/.release/$t"
+    if [[ -d $dist/$t ]] && mv --exchange -T "$dist/.release/$t" "$dist/$t" 2>/dev/null; then
+      rm -rf "${dist:?}/.release/$t" # now the previous one
+    else
+      rm -rf "${dist:?}/$t" && mv -T "$dist/.release/$t" "$dist/$t"
     fi
   done
-  [[ -n $signed ]] || pending=$ver
+  rmdir "$dist/.release"
+  rm -f "$dist"/*.zip "$dist"/*.xpi
+  cp "$release"/hurtle-*.zip "$release"/hurtle-firefox-*.xpi "$dist/"
+  echo "    the $tag extension is in extension/dist/{chrome,firefox}"
+}
+
+signed=""
+pending=""
+if [[ -n $release ]]; then
+  install_release_extension
+  # Signed by AMO for the release already: nothing to submit.
+  if [[ -f $root/extension/dist/hurtle-firefox-$version.xpi ]]; then
+    signed=$root/extension/dist/hurtle-firefox-$version.xpi
+  fi
+else
+  "$root/extension/build.sh"
+
+  # Only the two AMO keys are read from .env.local, not the whole file.
+  if [[ -f $root/.env.local ]]; then
+    for var in AMO_JWT_ISSUER AMO_JWT_SECRET; do
+      [[ -n ${!var:-} ]] && continue
+      val=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\+\)\?$var=//p" "$root/.env.local" | tail -1)
+      val=${val%\"}; val=${val#\"}; val=${val%\'}; val=${val#\'}
+      [[ -n $val ]] && export "$var=$val"
+    done
+  fi
+  if [[ ${HURTLE_SIGN:-1} != 0 && -n ${AMO_JWT_ISSUER:-} && -n ${AMO_JWT_SECRET:-} ]]; then
+    ver=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$root/extension/dist/firefox/manifest.json")
+    echo "==> submitting the Firefox add-on $ver to AMO for signing (unlisted)"
+    rm -rf "$root/extension/dist/signed"
+    # Don't block on AMO's approval: upload, check for a minute and a half, move on.
+    # A re-run in the same quarter hour resubmits the same version, which AMO
+    # refuses; the check below still finds the earlier upload.
+    mise run ext:submit || echo "warning: upload failed (already submitted?)" >&2
+    rm -rf "$root/extension/dist/signed"
+    for _ in 1 2 3 4 5 6; do
+      sleep 15
+      if "$root/scripts/amo-signed.py" "$ver" >/dev/null; then
+        signed="$root/extension/dist/hurtle-firefox-$ver.xpi"
+        break
+      fi
+    done
+    [[ -n $signed ]] || pending=$ver
+  fi
 fi
 
 cat <<MSG

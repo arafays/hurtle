@@ -97,6 +97,8 @@ pub struct HurtleView {
     assoc: std::cell::Cell<Option<assoc::Status>>,
     /// What "Make default" did.
     assoc_note: Option<SharedString>,
+    /// Starts at sign-in (cached per panel opening: Windows asks `reg`).
+    autostart: std::cell::Cell<Option<bool>>,
     _poll: Task<()>,
 }
 
@@ -172,6 +174,7 @@ impl HurtleView {
             folders_fp: 0,
             assoc: std::cell::Cell::new(None),
             assoc_note: None,
+            autostart: std::cell::Cell::new(None),
             _poll: poll,
         };
         this.refresh(cx);
@@ -358,14 +361,11 @@ impl HurtleView {
                 )
         };
         let main = short_path(&s.download_dir);
-        let mut panel = v_flex()
-            .id("folders")
-            .flex_1()
-            .overflow_y_scroll()
+        let mut folders = v_flex()
             .child(
                 v_flex()
                     .px_4()
-                    .pt_3()
+                    .pt_4()
                     .pb_2()
                     .gap_1()
                     .child(div().text_base().font_semibold().child("Download folders"))
@@ -377,7 +377,7 @@ impl HurtleView {
             .child(row("main", "Main folder (everything else)", Some(main.clone()), "", None, cx));
         for (id, label) in util::CATEGORIES {
             let path = s.type_dirs.get(id).map(|p| short_path(p));
-            panel = panel.child(row(
+            folders = folders.child(row(
                 id,
                 label,
                 path,
@@ -386,26 +386,44 @@ impl HurtleView {
                 cx,
             ));
         }
-        panel = panel.child(
+        let mut general = v_flex().child(
             v_flex()
                 .px_4()
-                .pt_4()
+                .pt_3()
                 .pb_2()
-                .child(div().text_base().font_semibold().child("Behavior")),
+                .child(div().text_base().font_semibold().child("General")),
         );
-        for (id, label, on) in [
+        let autostart = self.autostart.get().unwrap_or_else(|| {
+            let on = hurtle_core::autostart::is_enabled();
+            self.autostart.set(Some(on));
+            on
+        });
+        for (id, label, hint, on) in [
+            (
+                "autostart",
+                "Start Hurtle when you sign in",
+                if cfg!(target_os = "linux") {
+                    "Waits in the tray, ready for the browser extension"
+                } else {
+                    "Ready for the browser extension"
+                },
+                autostart,
+            ),
             (
                 "retry",
                 "Retry failed downloads automatically",
+                "",
                 s.auto_retry,
             ),
             (
                 "notify",
                 "Notify when a download finishes or fails",
+                "",
                 s.notify,
             ),
         ] {
-            panel = panel.child(
+            let muted = cx.theme().muted_foreground;
+            general = general.child(
                 h_flex()
                     .gap_3()
                     .px_4()
@@ -413,7 +431,15 @@ impl HurtleView {
                     .items_center()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(div().flex_1().text_sm().child(label))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(label))
+                            .when(!hint.is_empty(), |el| {
+                                el.child(div().text_xs().text_color(muted).child(hint))
+                            }),
+                    )
                     .child(
                         Button::new(SharedString::from(format!("toggle-{id}")))
                             .outline()
@@ -421,6 +447,16 @@ impl HurtleView {
                             .selected(on)
                             .label(if on { "On" } else { "Off" })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if id == "autostart" {
+                                    if let Err(e) = hurtle_core::autostart::set(!on) {
+                                        this.error = Some(
+                                            format!("Couldn't change start at sign-in: {e}").into(),
+                                        );
+                                    }
+                                    this.autostart.set(None);
+                                    cx.notify();
+                                    return;
+                                }
                                 let mut s = this.engine.settings();
                                 match id {
                                     "retry" => s.auto_retry = !s.auto_retry,
@@ -435,7 +471,12 @@ impl HurtleView {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let data_dir = hurtle_core::data_dir();
-        panel
+        v_flex()
+            .id("folders")
+            .flex_1()
+            .overflow_y_scroll()
+            .child(general)
+            .child(folders)
             .child(self.render_torrent_settings(&s, cx))
             .child(
                 v_flex()
@@ -891,12 +932,17 @@ impl HurtleView {
             .child(
                 Button::new("folders")
                     .ghost()
-                    .icon(IconName::Folder)
+                    .icon(IconName::Settings)
                     .selected(self.show_folders)
-                    .tooltip("Folders and settings")
+                    .tooltip(if self.show_folders {
+                        "Back to downloads"
+                    } else {
+                        "Settings"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_folders = !this.show_folders;
                         this.assoc.set(None);
+                        this.autostart.set(None);
                         cx.notify();
                     })),
             )

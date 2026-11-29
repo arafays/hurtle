@@ -7,6 +7,7 @@
 //! connection therefore deliver roughly `connections ×` the single-stream speed.
 
 pub mod assoc;
+pub mod autostart;
 pub mod ipc;
 mod job;
 pub mod log;
