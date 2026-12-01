@@ -206,6 +206,7 @@ impl HurtleView {
             settings.connections.hash(&mut h);
             settings.auto_retry.hash(&mut h);
             settings.notify.hash(&mut h);
+            settings.start_minimized.hash(&mut h);
             h.finish()
         };
         if folders_fp != self.folders_fp {
@@ -410,6 +411,12 @@ impl HurtleView {
                 autostart,
             ),
             (
+                "minimized",
+                "Start minimized to the tray",
+                "When Hurtle starts at sign-in; needs a system tray",
+                s.start_minimized,
+            ),
+            (
                 "retry",
                 "Retry failed downloads automatically",
                 "",
@@ -460,6 +467,7 @@ impl HurtleView {
                                 let mut s = this.engine.settings();
                                 match id {
                                     "retry" => s.auto_retry = !s.auto_retry,
+                                    "minimized" => s.start_minimized = !s.start_minimized,
                                     _ => s.notify = !s.notify,
                                 }
                                 this.engine.set_settings(s);
