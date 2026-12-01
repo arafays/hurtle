@@ -32,11 +32,12 @@ Hurtle $version — multi-connection download manager
 1. Start Hurtle once. It registers itself with Chrome, Chromium, Brave, Edge,
    Vivaldi and Firefox so the browser extension can reach it.
    (To redo that by hand: hurtle-host --register; to undo: hurtle-host --unregister)
-2. Install the browser extension from the same release page:
-   - Chrome/Brave/Edge: unzip hurtle-chrome-$version.zip, open chrome://extensions,
+2. Install the browser extension from its own releases (it is versioned
+   separately from the app): https://github.com/arafays/hurtle/releases?q=ext-v
+   - Chrome/Brave/Edge: unzip hurtle-chrome-<version>.zip, open chrome://extensions,
      turn on Developer mode, "Load unpacked", pick the unzipped folder.
    - Firefox: install the .xpi (signed builds), or about:debugging →
-     "Load Temporary Add-on" → manifest.json from hurtle-firefox-$version.zip.
+     "Load Temporary Add-on" → manifest.json from hurtle-firefox-<version>.zip.
 3. Video sites and HLS/DASH streams use yt-dlp, ffmpeg and deno. Installed
    copies are used; otherwise Hurtle fetches them the first time you save a
    video (official releases, SHA-256 checked) and keeps yt-dlp updated.

@@ -340,12 +340,12 @@ footer a { color: var(--muted); }
         <span class="how">Same as x86‑64.</span>
         <span class="get"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v10M5.5 8.5 10 13l4.5-4.5M4 17h12"/></svg><span class="lbl">Download</span></span>
       </a>
-      <a class="dl" data-os="ext-chrome" data-match="^hurtle-chrome-.*\.zip$" href="https://github.com/arafays/hurtle/releases/latest">
+      <a class="dl" data-os="ext-chrome" data-match="^hurtle-chrome-.*\.zip$" href="https://github.com/arafays/hurtle/releases?q=ext-v">
         <span class="os"><b>Chrome, Brave, Edge extension</b></span><span class="file">hurtle-chrome-….zip</span>
         <span class="how">Unzip, open <code>chrome://extensions</code>, turn on Developer mode, then Load unpacked. Keep the unzipped folder where it is: the browser loads it from there. Not on the Chrome Web Store.</span>
         <span class="get"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v10M5.5 8.5 10 13l4.5-4.5M4 17h12"/></svg><span class="lbl">Download</span></span>
       </a>
-      <a class="dl" data-os="ext-firefox" data-match="^hurtle-firefox-.*\.xpi$" href="https://github.com/arafays/hurtle/releases/latest">
+      <a class="dl" data-os="ext-firefox" data-match="^hurtle-firefox-.*\.xpi$" href="https://github.com/arafays/hurtle/releases?q=ext-v">
         <span class="os"><b>Firefox, Zen, LibreWolf add-on</b></span><span class="file">hurtle-firefox-….xpi</span>
         <span class="how">Signed by Mozilla. Needs Firefox 142 or newer. Open the file and confirm the install. It updates itself after that.</span>
         <span class="get"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v10M5.5 8.5 10 13l4.5-4.5M4 17h12"/></svg><span class="lbl">Download</span></span>
@@ -727,12 +727,26 @@ mise run install</pre>
     }
     setTimeout(() => { copy.textContent = "Copy"; copy.classList.remove("ok"); }, 1600);
   });
-  fetch("https://api.github.com/repos/arafays/hurtle/releases/latest")
+  // The app (v<version>) and the extension (ext-v<version>) are released separately.
+  fetch("https://api.github.com/repos/arafays/hurtle/releases?per_page=30")
     .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
-    .then((rel) => {
-      const assets = rel.assets || [];
-      const find = (re) => assets.find((x) => new RegExp(re).test(x.name) && !/unsigned/.test(x.name));
+    .then((all) => {
+      const stable = all.filter((x) => !x.draft && !x.prerelease);
+      const rel = stable.find((x) => /^v\d/.test(x.tag_name));
+      const extRel = stable.find((x) => /^ext-v\d/.test(x.tag_name));
+      if (!rel) return Promise.reject("no app release");
       document.querySelectorAll(".dl").forEach((card) => {
+        const isExt = card.dataset.os.startsWith("ext-");
+        // Extension files: the newest ext-v release, else the newest release of any kind that has them
+        // (extension 0.4.3 shipped inside app release v0.4.3).
+        const pool = isExt ? [extRel, ...stable].filter(Boolean) : [rel];
+        const find = (re) => {
+          for (const r of pool) {
+            const x = (r.assets || []).find((y) => new RegExp(re).test(y.name) && !/unsigned/.test(y.name));
+            if (x) return x;
+          }
+        };
+        const from = isExt ? extRel || rel : rel;
         const a = find(card.dataset.match) || (card.dataset.fallback && find(card.dataset.fallback));
         if (!a) {
           if (card.dataset.os === "ext-firefox") {
@@ -740,7 +754,7 @@ mise run install</pre>
             card.querySelector(".how").textContent = "This release has no signed add-on. Use the unsigned build in Developer Edition, Nightly or Zen with xpinstall.signatures.required set to false, or load the zip as a temporary add-on.";
             card.querySelector(".file").textContent = "see the release page";
             card.querySelector(".lbl").textContent = "Open release page";
-            card.href = rel.html_url;
+            card.href = (from || rel).html_url;
           }
           return;
         }

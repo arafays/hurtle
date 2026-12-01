@@ -100,6 +100,6 @@ if (-not $cur -or -not ($cur.Split(';') | Where-Object { [Environment]::ExpandEn
 & (Join-Path $Dir 'hurtle-host.exe') --register | Out-Null
 
 Write-Host "Hurtle $version installed to $Dir."
-Write-Host 'Start it from the Start menu, then install the browser extension from the release page:'
-Write-Host "  https://github.com/$Repo/releases/tag/v$version"
+Write-Host 'Start it from the Start menu, then install the browser extension (released separately):'
+Write-Host "  https://github.com/$Repo/releases?q=ext-v"
 Write-Host 'Open a new terminal to use hurtle-cli.'

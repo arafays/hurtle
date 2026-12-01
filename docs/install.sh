@@ -127,10 +127,11 @@ main() {
 
 Hurtle $version is installed in $where.
 
-Next: install the browser extension (from https://github.com/$REPO/releases/tag/v$version):
-  - Chrome/Brave/Edge: unzip hurtle-chrome-$version.zip, open chrome://extensions,
+Next: install the browser extension (it is released separately, newest at
+https://github.com/$REPO/releases?q=ext-v):
+  - Chrome/Brave/Edge: unzip hurtle-chrome-<version>.zip, open chrome://extensions,
     turn on Developer mode, "Load unpacked", pick the folder.
-  - Firefox: open the signed hurtle-firefox-$version.xpi.
+  - Firefox: open the signed hurtle-firefox-<version>.xpi.
 Uninstall: curl -fsSL https://arafays.github.io/hurtle/install.sh | sh -s -- --uninstall
 TXT
 }

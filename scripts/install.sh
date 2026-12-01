@@ -13,11 +13,12 @@
 # It doesn't wait for AMO's approval past ~90s: `mise run ext:fetch-signed
 # <version>` picks the xpi up later. HURTLE_SIGN=0 skips signing.
 #
-# When the checkout is a published release (its v<version> tag, with nothing
-# that goes into the build changed since, committed or not), the release's
-# own binaries and extension are downloaded (gh, SHA-256 checked) instead:
-# no build, and no AMO submission of an add-on that is already signed.
-# HURTLE_BUILD=1 builds anyway.
+# The app (v<version> tag, Cargo.toml) and the extension (ext-v<version> tag,
+# extension/version.txt) are released separately. When the checkout matches a
+# published release of one (its tag, with nothing that goes into that part
+# changed since, committed or not), the release's files are downloaded (gh,
+# SHA-256 checked) instead: no build, and no AMO submission of an add-on that
+# is already signed. HURTLE_BUILD=1 builds both anyway.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 prefix=${PREFIX:-$HOME/.local}
@@ -39,54 +40,78 @@ done
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 tag=v$version
-# What goes into the binaries and the extension. Docs, workflows, packaging
-# and these scripts can change after a release without making it stale.
-build_paths=(. ':(exclude)docs' ':(exclude)*.md' ':(exclude).github' ':(exclude)packaging' ':(exclude)scripts')
+extver=$(tr -d '[:space:]' < "$root/extension/version.txt")
+exttag=ext-v$extver
+# What goes into the binaries, and into the extension. Docs, workflows,
+# packaging and these scripts can change after a release without making it
+# stale.
+build_paths=(. ':(exclude)docs' ':(exclude)*.md' ':(exclude).github' ':(exclude)packaging' ':(exclude)scripts' ':(exclude)extension')
+ext_paths=(extension ':(exclude)*.md')
 
-# Is this checkout the published release? Says why not, returns 1.
-release_matches() {
+# Is this checkout the published <tag>, as far as the given paths go? Says why
+# not, returns 1.   published_matches <tag> <path>...
+published_matches() {
+  local t=$1 at
+  shift
   [[ ${HURTLE_BUILD:-0} != 1 ]] || return 1
+  command -v gh >/dev/null || { echo "note: gh not found, building from source"; return 1; }
+  at=$(git -C "$root" rev-parse -q --verify "$t^{commit}") || return 1
+  if ! git -C "$root" diff --quiet "$t" -- "$@" ||
+    [[ -n $(git -C "$root" ls-files --others --exclude-standard -- "$@") ]]; then
+    echo "==> changes since $t: building from source"
+    return 1
+  fi
+  # The published release was built from a commit with these same files.
+  if [[ $(cd "$root" && gh api "repos/{owner}/{repo}/commits/$t" -q .sha 2>/dev/null) != "$at" ]]; then
+    echo "==> $t isn't published (or was built from another commit): building from source"
+    return 1
+  fi
+}
+
+release_matches() {
   [[ $(uname -s) == Linux ]] || return 1
   case $(uname -m) in
     x86_64 | amd64) arch=x86_64 ;;
     aarch64 | arm64) arch=aarch64 ;;
     *) return 1 ;;
   esac
-  command -v gh >/dev/null || { echo "note: gh not found, building from source"; return 1; }
-  local at
-  at=$(git -C "$root" rev-parse -q --verify "$tag^{commit}") || return 1
-  if ! git -C "$root" diff --quiet "$tag" -- "${build_paths[@]}" ||
-    [[ -n $(git -C "$root" ls-files --others --exclude-standard -- "${build_paths[@]}") ]]; then
-    echo "==> changes since $tag: building from source"
-    return 1
-  fi
-  # The published release was built from this same commit.
-  if [[ $(cd "$root" && gh api "repos/{owner}/{repo}/commits/$tag" -q .sha 2>/dev/null) != "$at" ]]; then
-    echo "==> $tag isn't published (or was built from another commit): building from source"
-    return 1
-  fi
+  published_matches "$tag" "${build_paths[@]}"
 }
 
-# Download the release's files for this machine into $release, each checked
-# against its SHA256SUMS.txt, and unpack the binaries.
-fetch_release() {
-  release=$(mktemp -d)
-  local tarball=hurtle-$version-linux-$arch.tar.gz f
-  echo "==> $tag is published and nothing changed since: downloading it instead of building"
-  (cd "$root" && gh release download "$tag" -D "$release" -p SHA256SUMS.txt -p "$tarball" \
-    -p "hurtle-chrome-$version.zip" -p "hurtle-firefox-$version.zip" \
-    -p "hurtle-firefox-$version-unsigned.xpi") || return 1
-  # Only there when AMO signed it.
-  (cd "$root" && gh release download "$tag" -D "$release" -p "hurtle-firefox-$version.xpi" 2>/dev/null) || true
-  for f in "$release"/*; do
+# Check every file in $1 against its SHA256SUMS.txt.
+verify_sums() {
+  local dir=$1 f
+  for f in "$dir"/*; do
     f=${f##*/}
     [[ $f == SHA256SUMS.txt ]] && continue
-    grep -E "^[0-9a-f]{64}  $f\$" "$release/SHA256SUMS.txt" | (cd "$release" && sha256sum -c --quiet --strict -) || {
+    grep -E "^[0-9a-f]{64}  $f\$" "$dir/SHA256SUMS.txt" | (cd "$dir" && sha256sum -c --quiet --strict -) || {
       echo "error: $f doesn't match the release's SHA256SUMS.txt" >&2
       return 1
     }
   done
+}
+
+# Download the app release's files for this machine into $release and unpack
+# the binaries.
+fetch_release() {
+  release=$(mktemp -d)
+  local tarball=hurtle-$version-linux-$arch.tar.gz
+  echo "==> $tag is published and nothing changed since: downloading it instead of building"
+  (cd "$root" && gh release download "$tag" -D "$release" -p SHA256SUMS.txt -p "$tarball") || return 1
+  verify_sums "$release" || return 1
   tar -C "$release" -xzf "$release/$tarball"
+}
+
+# The same for the extension release into $extrelease.
+fetch_extension_release() {
+  extrelease=$(mktemp -d)
+  echo "==> $exttag is published and the extension is unchanged: downloading it instead of building"
+  (cd "$root" && gh release download "$exttag" -D "$extrelease" -p SHA256SUMS.txt \
+    -p "hurtle-chrome-$extver.zip" -p "hurtle-firefox-$extver.zip" \
+    -p "hurtle-firefox-$extver-unsigned.xpi") || return 1
+  # Only there when AMO signed it.
+  (cd "$root" && gh release download "$exttag" -D "$extrelease" -p "hurtle-firefox-$extver.xpi" 2>/dev/null) || true
+  verify_sums "$extrelease"
 }
 
 release=""
@@ -97,7 +122,16 @@ if release_matches; then
     release=""
   fi
 fi
-[[ -z $release ]] || trap 'rm -rf "$release"' EXIT
+
+extrelease=""
+if published_matches "$exttag" "${ext_paths[@]}"; then
+  if ! fetch_extension_release; then
+    echo "warning: downloading $exttag failed, building from source" >&2
+    rm -rf "$extrelease"
+    extrelease=""
+  fi
+fi
+trap 'rm -rf "$release" "$extrelease"' EXIT
 
 if [[ -n $release ]]; then
   bindir=$release/hurtle-$version-linux-$arch
@@ -148,7 +182,7 @@ install_release_extension() {
   mkdir -p "$dist/.release"
   for t in chrome firefox; do
     rm -rf "$dist/.release/$t"
-    python3 -I -m zipfile -e "$release/hurtle-$t-$version.zip" "$dist/.release/$t"
+    python3 -I -m zipfile -e "$extrelease/hurtle-$t-$extver.zip" "$dist/.release/$t"
     if [[ -d $dist/$t ]] && mv --exchange -T "$dist/.release/$t" "$dist/$t" 2>/dev/null; then
       rm -rf "${dist:?}/.release/$t" # now the previous one
     else
@@ -157,17 +191,17 @@ install_release_extension() {
   done
   rmdir "$dist/.release"
   rm -f "$dist"/*.zip "$dist"/*.xpi
-  cp "$release"/hurtle-*.zip "$release"/hurtle-firefox-*.xpi "$dist/"
-  echo "    the $tag extension is in extension/dist/{chrome,firefox}"
+  cp "$extrelease"/hurtle-*.zip "$extrelease"/hurtle-firefox-*.xpi "$dist/"
+  echo "    the $exttag extension is in extension/dist/{chrome,firefox}"
 }
 
 signed=""
 pending=""
-if [[ -n $release ]]; then
+if [[ -n $extrelease ]]; then
   install_release_extension
   # Signed by AMO for the release already: nothing to submit.
-  if [[ -f $root/extension/dist/hurtle-firefox-$version.xpi ]]; then
-    signed=$root/extension/dist/hurtle-firefox-$version.xpi
+  if [[ -f $root/extension/dist/hurtle-firefox-$extver.xpi ]]; then
+    signed=$root/extension/dist/hurtle-firefox-$extver.xpi
   fi
 else
   "$root/extension/build.sh"

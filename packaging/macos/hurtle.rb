@@ -43,7 +43,7 @@ cask "hurtle" do
     Hurtle is ad-hoc signed but not notarized by Apple. This cask removes the
     quarantine attribute on install; if macOS still refuses to open it, run:
       xattr -dr com.apple.quarantine /Applications/Hurtle.app
-    Install the browser extension from the release page:
-      https://github.com/arafays/hurtle/releases/tag/v#{version}
+    Install the browser extension from its own releases:
+      https://github.com/arafays/hurtle/releases?q=ext-v
   EOS
 end

@@ -6,7 +6,9 @@
 # plus .zip packages next to them.
 set -euo pipefail
 cd "$(dirname "$0")"
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -1)
+# The extension has its own version (extension/version.txt), released with an
+# `ext-v<version>` tag, separate from the app's `v<version>` in Cargo.toml.
+version=$(tr -d '[:space:]' < version.txt)
 # Local builds get a 4th version part (day of year and quarter hour, UTC), so
 # reinstalling a rebuilt add-on is an update: Firefox and Zen otherwise keep
 # serving the old files of a same-version reinstall. Release builds (CI) don't.

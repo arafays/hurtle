@@ -3,7 +3,7 @@
 # add-on's `update_url` points at (served by GitHub Pages from docs/).
 #   scripts/firefox-update.sh <version> <signed.xpi>
 # Format: https://extensionworkshop.com/documentation/manage/updating-your-extension/
-# Each entry links the xpi on that version's GitHub release, with its sha256,
+# Each entry links the xpi on that version's `ext-v<version>` GitHub release, with its sha256,
 # the release page as update_info_url, and the xpi's own strict_min_version.
 # Re-running for a version replaces its entry; entries are kept newest first.
 set -euo pipefail
@@ -27,9 +27,9 @@ with open(path) as f:
 updates = doc["addons"][gecko["id"]]["updates"]  # KeyError: the xpi has another add-on id
 entry = {
     "version": version,
-    "update_link": f"{release}/download/v{version}/hurtle-firefox-{version}.xpi",
+    "update_link": f"{release}/download/ext-v{version}/hurtle-firefox-{version}.xpi",
     "update_hash": f"sha256:{digest}",
-    "update_info_url": f"{release}/tag/v{version}",
+    "update_info_url": f"{release}/tag/ext-v{version}",
 }
 if "strict_min_version" in gecko:
     entry["applications"] = {"gecko": {"strict_min_version": gecko["strict_min_version"]}}

@@ -1,8 +1,10 @@
 name: Release
 
 # Push a tag like v0.1.0 (it must match `version` in Cargo.toml) to build the
-# Linux, Windows and macOS packages plus the browser extension, and publish
-# them as a GitHub release with SHA256SUMS. Run it by hand (Actions > Release >
+# Linux, Windows and macOS packages and publish them as a GitHub release with
+# SHA256SUMS. The browser extension has its own version and release
+# (extension-release.yml, tags `ext-v<version>`): an app release doesn't rebuild,
+# re-sign or resubmit it. Run it by hand (Actions > Release >
 # Run workflow) for a dry run: everything is built and collected as workflow
 # artifacts, nothing is published.
 on:
@@ -110,49 +112,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  extension:
-    name: Browser extension
-    needs: [prepare, verify]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    env:
-      MISE_DISABLE_TOOLS: rust # `mise run` would otherwise install Rust too
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
-        with:
-          install_args: node aube
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.local/share/aube/store
-          key: aube-store-${{ runner.os }}-${{ hashFiles('extension/aube-lock.yaml') }}
-          restore-keys: aube-store-${{ runner.os }}-
-      - run: mise run ext:lint # builds extension/dist/{chrome,firefox} + zips first
-      - name: Collect zips
-        run: mkdir -p dist && cp extension/dist/*.zip extension/dist/*-unsigned.xpi dist/
-      # Firefox only installs signed add-ons permanently. With AMO API keys
-      # (https://addons.mozilla.org/developers/addon/api/key/) set as the
-      # AMO_JWT_ISSUER / AMO_JWT_SECRET secrets, sign it as an unlisted
-      # (self-distributed) add-on; without them the unsigned xpi still ships.
-      - name: Sign Firefox add-on
-        env:
-          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
-          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        if: env.AMO_JWT_ISSUER != ''
-        run: |
-          mise run ext:sign
-          for f in extension/dist/signed/*.xpi; do mv "$f" "dist/hurtle-firefox-$VERSION.xpi"; done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: hurtle-extension
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
-
   publish:
     name: Checksums + release
-    needs: [prepare, build, extension]
+    needs: [prepare, build]
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -187,17 +149,8 @@ jobs:
           name: package-manifests
           path: manifests
           retention-days: 30
-      # The notes point Firefox users at the signed xpi; without AMO secrets only
-      # the unsigned one ships, so say that instead of linking a missing file.
       - name: Release notes
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          cp .github/release-notes.md "$RUNNER_TEMP/notes.md"
-          if [[ ! -f dist/hurtle-firefox-$VERSION.xpi ]]; then
-            echo "::warning::no signed Firefox xpi (AMO secrets unset?); notes point at the unsigned one"
-            sed -i "/^- Firefox, Zen, LibreWolf:/c\\- Firefox, Zen, LibreWolf: this release has no Mozilla-signed add-on. Load \`hurtle-firefox-$VERSION-unsigned.xpi\` as a temporary add-on (\`about:debugging\` → *Load Temporary Add-on*), or use Developer/Nightly with signing disabled." "$RUNNER_TEMP/notes.md"
-          fi
+        run: cp .github/release-notes.md "$RUNNER_TEMP/notes.md"
       - name: Attest build provenance
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -211,43 +164,5 @@ jobs:
           body_path: ${{ runner.temp }}/notes.md
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
-
-  # Installed copies of the unlisted Firefox add-on update themselves from
-  # docs/updates.json (the manifest's `update_url`, on GitHub Pages). Once the
-  # release is up, list its signed xpi there and push that to main.
-  firefox-update:
-    name: Firefox update manifest
-    needs: [prepare, publish]
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    permissions:
-      contents: write # push docs/updates.json
-      pages: write # rebuild Pages
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: hurtle-extension
-          path: ext
-      - name: Update docs/updates.json
-        run: |
-          xpi="ext/hurtle-firefox-$VERSION.xpi"
-          if [[ ! -f $xpi ]]; then
-            echo "::warning::no signed xpi (AMO secrets unset?); update manifest left alone"
-            exit 0
-          fi
-          scripts/firefox-update.sh "$VERSION" "$xpi"
-          if git diff --quiet docs/updates.json; then exit 0; fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Firefox update manifest: $VERSION" docs/updates.json
-          git pull --rebase origin main # main may have moved since checkout
-          git push origin HEAD:main
-          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" >/dev/null || true

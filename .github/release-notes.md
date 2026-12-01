@@ -15,9 +15,7 @@ Or install from a terminal: `curl -fsSL https://arafays.github.io/hurtle/install
 
 Running Hurtle once registers it with Chrome, Chromium, Brave, Edge, Vivaldi and Firefox, so the extension can reach it. If you move the files, run `hurtle-host --register` again (and `hurtle-host --unregister` to remove it).
 
-**Browser extension**
-- Chrome / Brave / Edge: unzip `hurtle-chrome-*.zip`, open `chrome://extensions`, turn on *Developer mode*, click *Load unpacked*, and pick the unzipped folder.
-- Firefox, Zen, LibreWolf: open `hurtle-firefox-<version>.xpi` (signed by Mozilla) and confirm. Once installed, it updates itself about once a day; `about:addons` → ⚙ → *Check for Updates* checks now. If you loaded it as a temporary add-on before, remove that first.
+**Browser extension.** It is released separately, so it isn't rebuilt with every app release. Get the newest one from the [extension releases](https://github.com/arafays/hurtle/releases?q=ext-v) (Chrome / Brave / Edge: unzip `hurtle-chrome-*.zip` and *Load unpacked*; Firefox, Zen, LibreWolf: open the signed `hurtle-firefox-*.xpi`, which then updates itself).
 
 **Video sites (YouTube etc.) and HLS/DASH streams** use yt-dlp, ffmpeg and deno. Installed copies are used if you have them; otherwise Hurtle fetches them from their official releases the first time you save a video, checks their SHA-256 sums, and keeps yt-dlp up to date.
 

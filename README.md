@@ -27,7 +27,7 @@ Or take a file from the [latest release](https://github.com/arafays/hurtle/relea
 
 The `.deb`, `setup.exe`, `.dmg` and the tarball's `install.sh` ship from 0.3.0 on. Windows and macOS builds are unsigned: SmartScreen may warn (More info, then Run anyway), and on macOS, if the app is blocked or "damaged", run `xattr -dr com.apple.quarantine /Applications/Hurtle.app`.
 
-Then add the extension: unzip `hurtle-chrome-<ver>.zip` and use **Load unpacked** at `chrome://extensions` (keep the folder; it is not on the Chrome Web Store), or open `hurtle-firefox-<ver>.xpi` in Firefox 142 or newer, Zen or LibreWolf.
+Then add the extension: unzip `hurtle-chrome-<ver>.zip` (from the newest [`ext-v` release](https://github.com/arafays/hurtle/releases?q=ext-v)) and use **Load unpacked** at `chrome://extensions` (keep the folder; it is not on the Chrome Web Store), or open `hurtle-firefox-<ver>.xpi` in Firefox 142 or newer, Zen or LibreWolf.
 
 ## Why it's faster
 
@@ -136,12 +136,19 @@ Push a tag that matches the version in `Cargo.toml`, e.g. `git tag v0.1.0 && git
 | `hurtle-<ver>-macos-aarch64.zip`, `…-macos-x86_64.zip`, and `.dmg` of each | `Hurtle.app` (ad-hoc signed, not notarized) |
 | `hurtle-<ver>-linux-x86_64.tar.gz`, `…-linux-aarch64.tar.gz` | `hurtle`, `hurtle-host`, `hurtle-cli`, `hurtle.desktop`, `install.sh` |
 | `hurtle_<ver>_amd64.deb`, `hurtle_<ver>_arm64.deb` | Debian / Ubuntu package |
-| `hurtle-chrome-<ver>.zip`, `hurtle-firefox-<ver>.zip` | the extension, plus `hurtle-firefox-<ver>-unsigned.xpi` |
-| `hurtle-firefox-<ver>.xpi` | the Firefox add-on, signed by AMO as unlisted (needs the `AMO_JWT_ISSUER`/`AMO_JWT_SECRET` secrets) |
 
 It publishes them as a GitHub release, with the install steps from `.github/release-notes.md`.
 
-**Firefox updates.** The add-on is unlisted on AMO, so AMO signs it but doesn't distribute it. Its manifest's `update_url` points at `https://arafays.github.io/hurtle/updates.json`, which is `docs/updates.json` on GitHub Pages. Firefox polls that about once a day, downloads the newest listed version from its GitHub release, checks the `sha256`, and updates in place. After a stable (non `-pre`) tagged release is published, the `firefox-update` job runs `scripts/firefox-update.sh <version> <signed.xpi>`. That script adds the entry with the hash, release-notes link and `strict_min_version`, then commits it to `main`. Run the script by hand if a version was signed outside CI. Running the workflow by hand builds the same files as artifacts, without publishing. `mise run package` builds this machine's archive into `dist/`.
+**The extension is versioned and released on its own.** Its version is `extension/version.txt`; the app's is `Cargo.toml`. An app release doesn't rebuild, sign or resubmit the extension, and an extension release doesn't touch the app. Push a tag that matches `extension/version.txt`, e.g. `git tag ext-v0.4.4 && git push origin ext-v0.4.4`. `.github/workflows/extension-release.yml` then publishes a release (never marked "latest", so that stays the newest app) with:
+
+| File | Contents |
+| --- | --- |
+| `hurtle-chrome-<ver>.zip`, `hurtle-firefox-<ver>.zip` | the extension, plus `hurtle-firefox-<ver>-unsigned.xpi` |
+| `hurtle-firefox-<ver>.xpi` | the Firefox add-on, signed by AMO as unlisted (needs the `AMO_JWT_ISSUER`/`AMO_JWT_SECRET` secrets) |
+
+Bump `extension/version.txt` only when something in `extension/` changed (every AMO version is permanent, so it can't be reused). Extension 0.4.3 and earlier shipped inside the matching app releases (`v0.4.x`).
+
+**Firefox updates.** The add-on is unlisted on AMO, so AMO signs it but doesn't distribute it. Its manifest's `update_url` points at `https://arafays.github.io/hurtle/updates.json`, which is `docs/updates.json` on GitHub Pages. Firefox polls that about once a day, downloads the newest listed version from its GitHub release, checks the `sha256`, and updates in place. After a stable (non `-pre`) `ext-v` release is published, the `firefox-update` job runs `scripts/firefox-update.sh <version> <signed.xpi>`. That script adds the entry with the hash, release-notes link and `strict_min_version`, then commits it to `main`. Run the script by hand if a version was signed outside CI. Running the workflow by hand builds the same files as artifacts, without publishing. `mise run package` builds this machine's archive into `dist/`.
 
 On first start, the app registers the `hurtle-host` next to it as the browser's native-messaging host, unless a working registration already exists. To do it explicitly, run `hurtle-host --register [path]` or `hurtle-host --unregister`.
 
