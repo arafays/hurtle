@@ -3,6 +3,17 @@
     "hurtle@arafays.github.io": {
       "updates": [
         {
+          "version": "0.4.3",
+          "update_link": "https://github.com/arafays/hurtle/releases/download/ext-v0.4.3/hurtle-firefox-0.4.3.xpi",
+          "update_hash": "sha256:eb084d7229b3d057300cbc86b18cd3e826bc92ce58c3cab1540de6ab9cebce35",
+          "update_info_url": "https://github.com/arafays/hurtle/releases/tag/ext-v0.4.3",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "142.0"
+            }
+          }
+        },
+        {
           "version": "0.4.2",
           "update_link": "https://github.com/arafays/hurtle/releases/download/v0.4.2/hurtle-firefox-0.4.2.xpi",
           "update_hash": "sha256:c942db462d7c3288a07fa0ffc5128df7b70b77fcf22f6e10242ae9a5ce911bc9",
