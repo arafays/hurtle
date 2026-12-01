@@ -141,6 +141,8 @@ pub struct Settings {
     pub auto_retry: bool,
     /// Desktop notifications when a download finishes or fails.
     pub notify: bool,
+    /// Started at sign-in (`--background`), stay in the tray instead of opening the window.
+    pub start_minimized: bool,
     /// Downloads allowed to run at once; the rest wait as `Queued`.
     pub max_active: usize,
     /// Global speed limit across all downloads, bytes/s (0 = unlimited).
@@ -181,6 +183,7 @@ impl Default for Settings {
             max_retries: 6,
             auto_retry: true,
             notify: true,
+            start_minimized: true,
             max_active: 4,
             speed_limit: 0,
             theme: "system".into(),

@@ -188,7 +188,7 @@ fn main() -> anyhow::Result<()> {
         }
         // Started at sign-in: stay in the tray. Without a tray there would be
         // no way back to the window, so open it anyway.
-        if !(background && has_tray) {
+        if !(background && has_tray && engine.settings().start_minimized) {
             open_main_window(&engine, !has_tray, cx);
             cx.activate(true);
         }
