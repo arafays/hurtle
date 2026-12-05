@@ -2,8 +2,8 @@
 //! what it's doing, and keeps it reachable after the window is closed.
 //!
 //! The tray lives on the engine's tokio runtime. It talks to the GPUI side
-//! only through two flags the app polls: `show` (open/raise the window) and
-//! `quit`.
+//! through atomic flags the app polls (`show`, `quit`, and whether a tray host
+//! is attached or still being waited on at login).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +16,10 @@ use ksni::menu::StandardItem;
 pub struct Flags {
     pub show: AtomicBool,
     pub quit: AtomicBool,
+    /// True while the tray icon is registered with a StatusNotifierWatcher.
+    pub tray: AtomicBool,
+    /// True while startup is still waiting for a StatusNotifierWatcher to appear.
+    pub tray_pending: AtomicBool,
 }
 
 struct HurtleTray {
@@ -66,6 +70,13 @@ impl ksni::Tray for HurtleTray {
     }
     fn activate(&mut self, _x: i32, _y: i32) {
         self.flags.show.store(true, Ordering::Relaxed);
+    }
+    fn watcher_online(&self) {
+        self.flags.tray.store(true, Ordering::Release);
+    }
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        self.flags.tray.store(false, Ordering::Release);
+        true
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         let busy = self.active + self.queued > 0;
@@ -144,26 +155,26 @@ fn pixmaps() -> Vec<ksni::Icon> {
     .collect()
 }
 
-/// Register the tray icon. Returns false when there's no session bus /
-/// tray host to talk to; the app then quits with its window as usual.
-pub fn start(engine: &Arc<Engine>, flags: Arc<Flags>) -> bool {
-    let tray = HurtleTray {
+/// How long to wait for `org.kde.StatusNotifierWatcher` to appear at session
+/// startup (e.g. while a Wayland shell/bar is still launching alongside XDG
+/// autostart entries).
+const WATCHER_WAIT: Duration = Duration::from_secs(15);
+const WATCHER_POLL: Duration = Duration::from_millis(250);
+
+fn build_tray(engine: &Arc<Engine>, flags: &Arc<Flags>, icon: Vec<ksni::Icon>) -> HurtleTray {
+    HurtleTray {
         engine: engine.clone(),
-        flags,
+        flags: flags.clone(),
         active: 0,
         queued: 0,
         speed: 0.0,
-        icon: pixmaps(),
-    };
-    let rt = engine.runtime().clone();
-    let handle = match rt.block_on(tray.spawn()) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("hurtle: no tray icon: {e}");
-            return false;
-        }
-    };
+        icon,
+    }
+}
+
+fn spawn_updater(engine: &Arc<Engine>, handle: ksni::Handle<HurtleTray>) {
     // Keep the tooltip/menu summary current.
+    let rt = engine.runtime().clone();
     let engine = Arc::downgrade(engine);
     rt.spawn(async move {
         let mut last = (usize::MAX, usize::MAX, u64::MAX);
@@ -194,5 +205,61 @@ pub fn start(engine: &Arc<Engine>, flags: Arc<Flags>) -> bool {
             }
         }
     });
-    true
+}
+
+/// Register the tray icon.
+///
+/// Updates `flags.tray` once registered. If the session bus is up but no
+/// `StatusNotifierWatcher` / tray host is ready yet (common at login while the
+/// desktop bar is still starting), sets `flags.tray_pending` and retries in the
+/// background until `WATCHER_WAIT` elapses.
+pub fn start(engine: &Arc<Engine>, flags: Arc<Flags>) {
+    let icon = pixmaps();
+    let rt = engine.runtime().clone();
+    match rt.block_on(build_tray(engine, &flags, icon.clone()).spawn()) {
+        Ok(handle) => {
+            flags.tray.store(true, Ordering::Release);
+            spawn_updater(engine, handle);
+        }
+        Err(ksni::Error::Dbus(e)) => {
+            eprintln!("hurtle: no tray icon: {e}");
+        }
+        Err(first_err) => {
+            flags.tray_pending.store(true, Ordering::Release);
+            let engine = Arc::downgrade(engine);
+            rt.spawn(async move {
+                let deadline = tokio::time::Instant::now() + WATCHER_WAIT;
+                let mut last_err = first_err;
+                loop {
+                    tokio::time::sleep(WATCHER_POLL).await;
+                    let Some(eng) = engine.upgrade() else {
+                        break;
+                    };
+                    match build_tray(&eng, &flags, icon.clone()).spawn().await {
+                        Ok(handle) => {
+                            // Publish `tray = true` before clearing `tray_pending` so
+                            // readers that check `tray_pending` then `tray` never see
+                            // both false on success.
+                            flags.tray.store(true, Ordering::Release);
+                            flags.tray_pending.store(false, Ordering::Release);
+                            spawn_updater(&eng, handle);
+                            return;
+                        }
+                        Err(ksni::Error::Dbus(e)) => {
+                            last_err = ksni::Error::Dbus(e);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                eprintln!("hurtle: no tray icon: {last_err}");
+                flags.tray_pending.store(false, Ordering::Release);
+            });
+        }
+    }
 }

@@ -103,6 +103,8 @@ fn main() -> anyhow::Result<()> {
     let flags = Arc::new(tray::Flags {
         show: AtomicBool::new(false),
         quit: AtomicBool::new(false),
+        tray: AtomicBool::new(false),
+        tray_pending: AtomicBool::new(false),
     });
     {
         let flag = flags.clone();
@@ -155,7 +157,7 @@ fn main() -> anyhow::Result<()> {
 
     // With a tray icon, closing the window leaves Hurtle running there (as
     // IDM does); "Quit" in the tray menu exits.
-    let has_tray = tray::start(&engine, flags.clone());
+    tray::start(&engine, flags.clone());
     notify::start(&engine);
 
     let app = gpui_kit::application().with_assets(AppAssets);
@@ -183,13 +185,22 @@ fn main() -> anyhow::Result<()> {
             async {}
         })
         .detach();
+        // Read `tray_pending` before `tray` (paired with Release stores in
+        // `tray.rs`) so a tray that finished registering right before `app.run`
+        // is never observed as both not-pending and not-online.
+        let tray_pending = flags.tray_pending.load(Ordering::Acquire);
+        let has_tray = flags.tray.load(Ordering::Acquire);
         if has_tray {
             cx.set_quit_mode(QuitMode::Explicit);
         }
-        // Started at sign-in: stay in the tray. Without a tray there would be
-        // no way back to the window, so open it anyway.
-        if !(background && has_tray && engine.settings().start_minimized) {
-            open_main_window(&engine, !has_tray, cx);
+        // Started at sign-in with "start minimized": stay in the tray. If the
+        // desktop's tray host hasn't come up yet (`tray_pending`), wait for it
+        // instead of opening the window; the poll loop falls back to opening
+        // the window if no tray ever appears.
+        let start_hidden = background && engine.settings().start_minimized;
+        let mut wait_for_tray = start_hidden && !has_tray && tray_pending;
+        if !(start_hidden && (has_tray || tray_pending)) {
+            open_main_window(&engine, &flags, cx);
             cx.activate(true);
         }
 
@@ -198,6 +209,7 @@ fn main() -> anyhow::Result<()> {
         let flags = flags.clone();
         cx.spawn(async move |cx| {
             let mut tick = 0u32;
+            let mut last_tray = has_tray;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))
@@ -211,6 +223,31 @@ fn main() -> anyhow::Result<()> {
                 if flags.quit.swap(false, Ordering::Relaxed) {
                     cx.update(|cx| cx.quit());
                     break;
+                }
+                let pending_now = flags.tray_pending.load(Ordering::Acquire);
+                let tray_now = flags.tray.load(Ordering::Acquire);
+                if tray_now != last_tray {
+                    last_tray = tray_now;
+                    cx.update(|cx| {
+                        cx.set_quit_mode(if tray_now {
+                            QuitMode::Explicit
+                        } else {
+                            QuitMode::Default
+                        });
+                    });
+                }
+                if wait_for_tray {
+                    if tray_now {
+                        wait_for_tray = false;
+                    } else if !pending_now {
+                        wait_for_tray = false;
+                        cx.update(|cx| {
+                            if cx.windows().is_empty() {
+                                open_main_window(&engine, &flags, cx);
+                                cx.activate(true);
+                            }
+                        });
+                    }
                 }
                 // "Choose a folder" from the browser extension: show the
                 // system picker and hand the answer back.
@@ -236,11 +273,12 @@ fn main() -> anyhow::Result<()> {
                         .detach();
                 }
                 if flags.show.swap(false, Ordering::Relaxed) {
+                    wait_for_tray = false;
                     cx.update(|cx| match cx.windows().first() {
                         Some(w) => {
                             let _ = w.update(cx, |_, window, _| window.activate_window());
                         }
-                        None => open_main_window(&engine, !has_tray, cx),
+                        None => open_main_window(&engine, &flags, cx),
                     });
                 }
             }
@@ -250,7 +288,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_main_window(engine: &Arc<Engine>, ask_before_close: bool, cx: &mut App) {
+fn open_main_window(engine: &Arc<Engine>, flags: &Arc<tray::Flags>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(860.), px(640.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -265,39 +303,43 @@ fn open_main_window(engine: &Arc<Engine>, ask_before_close: bool, cx: &mut App) 
         ..Default::default()
     };
     let engine = engine.clone();
+    let flags = flags.clone();
     if let Err(e) = gpui_kit::open_window(options, cx, move |window, cx| {
         theme::apply(&engine.settings().theme, Some(window), cx);
-        if ask_before_close {
-            // No tray: closing the window quits and pauses everything.
-            let engine = engine.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                let active = engine
-                    .snapshot()
-                    .iter()
-                    .filter(|d| d.status.is_active())
-                    .count();
-                if active == 0 {
-                    return true;
+        // Without a tray, closing the window quits and pauses everything:
+        // ask first if downloads are active. Check live because the tray can
+        // appear after the window opens (e.g. at session startup).
+        let close_engine = engine.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            if flags.tray.load(Ordering::Acquire) {
+                return true;
+            }
+            let active = close_engine
+                .snapshot()
+                .iter()
+                .filter(|d| d.status.is_active())
+                .count();
+            if active == 0 {
+                return true;
+            }
+            let rx = window.prompt(
+                PromptLevel::Warning,
+                &format!(
+                    "{active} download{} in progress",
+                    if active == 1 { "" } else { "s" }
+                ),
+                Some("Quitting pauses them. You can resume them next time."),
+                &["Quit", "Keep open"],
+                cx,
+            );
+            cx.spawn(async move |cx| {
+                if rx.await == Ok(0) {
+                    cx.update(|cx| cx.quit());
                 }
-                let rx = window.prompt(
-                    PromptLevel::Warning,
-                    &format!(
-                        "{active} download{} in progress",
-                        if active == 1 { "" } else { "s" }
-                    ),
-                    Some("Quitting pauses them. You can resume them next time."),
-                    &["Quit", "Keep open"],
-                    cx,
-                );
-                cx.spawn(async move |cx| {
-                    if rx.await == Ok(0) {
-                        cx.update(|cx| cx.quit());
-                    }
-                })
-                .detach();
-                false
-            });
-        }
+            })
+            .detach();
+            false
+        });
         cx.new(|cx| view::HurtleView::new(engine, window, cx))
     }) {
         eprintln!("hurtle: could not open window: {e:#}");
