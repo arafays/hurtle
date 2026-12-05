@@ -21,7 +21,7 @@ permissions:
 env:
   CI: "true" # build.sh: release builds have no local 4th version part
   MISE_LOCKED: 1
-  MISE_DISABLE_TOOLS: rust # `mise run` would otherwise install Rust too
+  MISE_DISABLE_TOOLS: rust,mr-boxington # `mise run` would otherwise install Rust too
 
 jobs:
   prepare:

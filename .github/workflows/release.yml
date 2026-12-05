@@ -73,11 +73,24 @@ jobs:
       - name: Linux build dependencies (GPUI)
         if: runner.os == 'Linux'
         run: sudo scripts/ci-linux-deps.sh
+      # mr-boxington has no macos-x64 release binary; use rust-cache there.
+      - name: Disable mr-boxington on Intel macOS
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          sed -i '' 's/, mr_boxington = true//' mise.toml
+          sed -i '' '/^mr-boxington =/d' mise.toml
       - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
-          install_args: rust
+          install_args: ${{ matrix.target == 'x86_64-apple-darwin' && 'rust' || 'rust mr-boxington' }}
       - run: rustup target add ${{ matrix.target }}
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        if: matrix.target != 'x86_64-apple-darwin'
+        with:
+          cache-key-suffix: release-${{ matrix.target }}
+          # Tags only restore. A manual dry run from main refreshes the cache.
+          save-on-workflow-dispatch: true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.target == 'x86_64-apple-darwin'
         with:
           shared-key: release-${{ matrix.target }}
           # Tags only restore. A manual dry run from main refreshes the cache.

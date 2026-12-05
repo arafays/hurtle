@@ -48,16 +48,13 @@ jobs:
       - name: Linux build dependencies (GPUI)
         if: runner.os == 'Linux'
         run: sudo scripts/ci-linux-deps.sh
-      # Only Rust (with clippy + rustfmt, see mise.toml); node/aube/linters aren't needed here.
+      # Rust (with clippy + rustfmt) + mr-boxington; node/aube/linters aren't needed here.
       - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
-          install_args: rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          install_args: rust mr-boxington
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
-          shared-key: ci-${{ matrix.key }}
-          # Pull requests restore main's cache but never write one.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          cache-key-suffix: ci-${{ matrix.key }}
       - run: mise run fmt:check
         if: runner.os == 'Linux'
       - run: mise run ci:rust
@@ -67,8 +64,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:
-      # `mise run` would otherwise install Rust too.
-      MISE_DISABLE_TOOLS: rust
+      # `mise run` would otherwise install Rust + mr-boxington too.
+      MISE_DISABLE_TOOLS: rust,mr-boxington
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
@@ -90,7 +87,7 @@ jobs:
     timeout-minutes: 15
     env:
       # `mise run` installs the task's own tool (cargo-deny, a prebuilt binary), not Rust.
-      MISE_DISABLE_TOOLS: rust
+      MISE_DISABLE_TOOLS: rust,mr-boxington
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
@@ -131,12 +128,10 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
-          install_args: rust node
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          install_args: rust mr-boxington node
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
-          shared-key: ci-e2e
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          cache-key-suffix: ci-e2e
       - name: Run e2e
         env:
           MISE_DISABLE_TOOLS: aube,shellcheck,actionlint

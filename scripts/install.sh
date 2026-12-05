@@ -41,12 +41,14 @@ done
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 tag=v$version
 extver=$(tr -d '[:space:]' < "$root/extension/version.txt")
-exttag=ext-v$extver
 # What goes into the binaries, and into the extension. Docs, workflows,
 # packaging and these scripts can change after a release without making it
 # stale.
 build_paths=(. ':(exclude)docs' ':(exclude)*.md' ':(exclude).github' ':(exclude)packaging' ':(exclude)scripts' ':(exclude)extension')
-ext_paths=(extension ':(exclude)*.md')
+ext_paths=(extension/src extension/chrome-key.txt extension/build.sh extension/version.txt)
+# Extension 0.4.3 and older shipped inside the v<version> app releases, before
+# extension/version.txt existed and build.sh started reading it.
+legacy_ext_paths=(extension/src extension/chrome-key.txt)
 
 # Is this checkout the published <tag>, as far as the given paths go? Says why
 # not, returns 1.   published_matches <tag> <path>...
@@ -102,6 +104,30 @@ fetch_release() {
   tar -C "$release" -xzf "$release/$tarball"
 }
 
+# Pick the published release tag whose extension matches this checkout:
+# ext-v<extver> for standalone extension releases, or v<extver> for 0.4.3 and
+# older (which shipped inside the app release). Sets exttag on success.
+extension_release_matches() {
+  if git -C "$root" rev-parse -q --verify "ext-v$extver^{commit}" >/dev/null; then
+    exttag=ext-v$extver
+    published_matches "$exttag" "${ext_paths[@]}"
+  else
+    exttag=v$extver
+    published_matches "$exttag" "${legacy_ext_paths[@]}"
+  fi
+}
+
+# True when extension/dist already holds the exact published $extver release
+# (not a 4-part local dev build), so an app-only install doesn't touch it.
+extension_dist_matches() {
+  local dist=$root/extension/dist cv fv
+  [[ -f $dist/chrome/manifest.json && -f $dist/firefox/manifest.json ]] || return 1
+  cv=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$dist/chrome/manifest.json" 2>/dev/null) || return 1
+  fv=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$dist/firefox/manifest.json" 2>/dev/null) || return 1
+  [[ $cv == "$extver" && $fv == "$extver" ]] || return 1
+  [[ -f $dist/hurtle-firefox-$extver.xpi ]] || return 1
+}
+
 # The same for the extension release into $extrelease.
 fetch_extension_release() {
   extrelease=$(mktemp -d)
@@ -123,9 +149,14 @@ if release_matches; then
   fi
 fi
 
+exttag=""
 extrelease=""
-if published_matches "$exttag" "${ext_paths[@]}"; then
-  if ! fetch_extension_release; then
+ext_uptodate=0
+if extension_release_matches; then
+  if extension_dist_matches; then
+    echo "==> extension $extver ($exttag) is unchanged and already in extension/dist: skipping"
+    ext_uptodate=1
+  elif ! fetch_extension_release; then
     echo "warning: downloading $exttag failed, building from source" >&2
     rm -rf "$extrelease"
     extrelease=""
@@ -197,7 +228,9 @@ install_release_extension() {
 
 signed=""
 pending=""
-if [[ -n $extrelease ]]; then
+if [[ $ext_uptodate == 1 ]]; then
+  :
+elif [[ -n $extrelease ]]; then
   install_release_extension
   # Signed by AMO for the release already: nothing to submit.
   if [[ -f $root/extension/dist/hurtle-firefox-$extver.xpi ]]; then
@@ -235,28 +268,33 @@ else
   fi
 fi
 
-cat <<MSG
+if [[ $ext_uptodate == 1 ]]; then
+  echo ""
+  echo "Done. Extension $extver is unchanged (already in $root/extension/dist)."
+else
+  cat <<MSG
 
 Done. Load the extension:
   Chrome/Brave/Edge/Vivaldi: chrome://extensions → Developer mode → Load unpacked → $root/extension/dist/chrome
 MSG
-if [[ -n $signed ]]; then
-  cat <<MSG
+  if [[ -n $signed ]]; then
+    cat <<MSG
   Firefox/Zen/LibreWolf:     about:addons → ⚙ → Install Add-on From File → $signed
                              (signed; replaces the installed one as an update)
 MSG
-elif [[ -n $pending ]]; then
-  cat <<MSG
+  elif [[ -n $pending ]]; then
+    cat <<MSG
   Firefox/Zen/LibreWolf:     $pending is uploaded and waiting for AMO's approval. Later, run
                                mise run ext:fetch-signed $pending
                              then about:addons → ⚙ → Install Add-on From File → $root/extension/dist/hurtle-firefox-$pending.xpi
 MSG
-else
-  cat <<MSG
+  else
+    cat <<MSG
   Firefox:                   about:debugging#/runtime/this-firefox → Load Temporary Add-on → $root/extension/dist/firefox/manifest.json
                              (or put AMO_JWT_ISSUER / AMO_JWT_SECRET in .env.local to get a signed .xpi)
   Zen/LibreWolf (permanent): about:config xpinstall.signatures.required = false,
                              then about:addons → ⚙ → Install Add-on From File → $root/extension/dist/hurtle-firefox-*-unsigned.xpi
 MSG
+  fi
 fi
 echo "Then start Hurtle from your launcher or run: hurtle"
