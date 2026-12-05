@@ -49,7 +49,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo scripts/ci-linux-deps.sh
       # Rust (with clippy + rustfmt) + mr-boxington; node/aube/linters aren't needed here.
-      - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install_args: rust mr-boxington
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
@@ -68,7 +68,7 @@ jobs:
       MISE_DISABLE_TOOLS: rust,mr-boxington
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install_args: node aube shellcheck actionlint
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -90,7 +90,7 @@ jobs:
       MISE_DISABLE_TOOLS: rust,mr-boxington
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: false
       - run: mise run ci:deny
@@ -126,7 +126,7 @@ jobs:
           curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -o "$HOME/.local/bin/yt-dlp"
           chmod +x "$HOME/.local/bin/yt-dlp"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install_args: rust mr-boxington node
       - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
