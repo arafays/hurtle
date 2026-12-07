@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hurtle Tab Manager</title>
+    <link rel="icon" type="image/png" href="icons/icon-32.png" />
+    <link rel="stylesheet" href="popup.css" />
+    <link rel="stylesheet" href="tabs.css" />
+  </head>
+  <body class="tabs-app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon-32.png" alt="" width="22" height="22" />
+        <h1>Hurtle Tab Manager</h1>
+      </div>
+      <div class="stats" id="topStats" aria-live="polite">Loading tabs…</div>
+      <div class="top-actions">
+        <button type="button" id="btnRefresh" title="Reload live tab list (R)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <span>Refresh</span>
+        </button>
+        <button type="button" id="btnSnapshot" title="Save a restorable snapshot of all open tabs">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>
+          <span>Snapshot</span>
+        </button>
+        <button type="button" id="btnExportMd" title="Export visible tabs as Markdown">Export MD</button>
+        <button type="button" id="btnExportJson" title="Export all tabs as JSON">Export JSON</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" hidden role="status">
+      <span id="bannerText"></span>
+      <div class="banner-actions" id="bannerActions"></div>
+      <button type="button" id="bannerClose" class="icon-btn" aria-label="Dismiss message">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+
+    <div class="workspace">
+      <!-- Left: Tab Explorer -->
+      <section class="explorer" aria-label="Open tabs">
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <input type="search" id="searchInput" placeholder="Search title, URL, or domain… (press /)" autocomplete="off" spellcheck="false" aria-label="Search tabs" />
+            <label class="regex-toggle" title="Treat search as regular expression">
+              <input type="checkbox" id="searchRegex" />
+              <span>.*</span>
+            </label>
+          </div>
+          <select id="scopeSelect" aria-label="Window scope">
+            <option value="all">All windows</option>
+          </select>
+          <div class="segmented" role="tablist" aria-label="Explorer view" id="viewTabs">
+            <button type="button" role="tab" data-view="domains" aria-selected="true">Domains</button>
+            <button type="button" role="tab" data-view="prefix" aria-selected="false">URL Prefix</button>
+            <button type="button" role="tab" data-view="windows" aria-selected="false">Windows</button>
+            <button type="button" role="tab" data-view="duplicates" aria-selected="false">Duplicates</button>
+          </div>
+        </div>
+
+        <div class="filterbar">
+          <div class="chips" id="filterChips" role="group" aria-label="Filter tabs">
+            <button type="button" class="fchip active" data-filter="all">All <span class="cnt" data-cnt="all">0</span></button>
+            <button type="button" class="fchip" data-filter="duplicates">Duplicates <span class="cnt" data-cnt="duplicates">0</span></button>
+            <button type="button" class="fchip" data-filter="stale">Stale <span class="cnt" data-cnt="stale">0</span></button>
+            <button type="button" class="fchip" data-filter="pinned">Pinned <span class="cnt" data-cnt="pinned">0</span></button>
+            <button type="button" class="fchip" data-filter="sleeping">Sleeping <span class="cnt" data-cnt="sleeping">0</span></button>
+            <button type="button" class="fchip" data-filter="audible">Audible <span class="cnt" data-cnt="audible">0</span></button>
+            <button type="button" class="fchip" data-filter="ungrouped">Ungrouped <span class="cnt" data-cnt="ungrouped">0</span></button>
+          </div>
+          <div class="filter-right">
+            <select id="ageFilter" aria-label="Minimum tab inactivity">
+              <option value="0">Any age</option>
+              <option value="1">&gt; 1 day</option>
+              <option value="3">&gt; 3 days</option>
+              <option value="7">&gt; 7 days</option>
+              <option value="14">&gt; 14 days</option>
+              <option value="30">&gt; 30 days</option>
+            </select>
+            <button type="button" id="btnToggleExpand" class="small" title="Collapse or expand all groups">Collapse all</button>
+          </div>
+        </div>
+
+        <div class="selbar" id="selBar">
+          <div class="sel-left">
+            <span id="selCount">0 selected</span>
+            <button type="button" id="btnSelVisible" class="link-btn">Select visible</button>
+            <button type="button" id="btnSelDups" class="link-btn">Select duplicates</button>
+            <button type="button" id="btnSelClear" class="link-btn" hidden>Clear</button>
+          </div>
+          <div class="sel-actions" id="selActions" hidden>
+            <button type="button" id="btnBulkSleep" class="small">Sleep</button>
+            <button type="button" id="btnBulkGroup" class="small">Group</button>
+            <button type="button" id="btnBulkMoveWin" class="small">New window</button>
+            <button type="button" id="btnBulkCopy" class="small">Copy URLs</button>
+            <button type="button" id="btnBulkClose" class="small danger">Close selected</button>
+          </div>
+        </div>
+
+        <div class="vlist-viewport" id="listViewport" tabindex="0" aria-label="Tab list">
+          <div class="vlist-spacer" id="listSpacer"></div>
+          <div class="vlist-rows" id="listRows"></div>
+          <div class="empty-state" id="listEmpty" hidden></div>
+        </div>
+      </section>
+
+      <!-- Right: Operations & Dry-Run Workbench -->
+      <aside class="workbench" aria-label="Actions and dry run">
+        <nav class="wb-tabs" role="tablist" aria-label="Operation mode" id="wbTabs">
+          <button type="button" role="tab" data-mode="dedupe" aria-selected="true">Duplicates</button>
+          <button type="button" role="tab" data-mode="organize" aria-selected="false">Sort &amp; Group</button>
+          <button type="button" role="tab" data-mode="cleanup" aria-selected="false">Cleanup</button>
+          <button type="button" role="tab" data-mode="pipeline" aria-selected="false">Pipeline</button>
+          <button type="button" role="tab" data-mode="snapshots" aria-selected="false">Snapshots</button>
+        </nav>
+
+        <div class="wb-scroll">
+          <!-- Mode: Duplicates -->
+          <div class="wb-panel" data-panel="dedupe">
+            <div class="field">
+              <label for="optMatchMode">URL matching rule</label>
+              <select id="optMatchMode">
+                <option value="clean">Clean URL (ignore #hash, www, tracking params)</option>
+                <option value="no-hash">Ignore #hash only</option>
+                <option value="exact">Exact URL match</option>
+                <option value="no-query">Ignore all query parameters (path only)</option>
+                <option value="domain">One tab per domain (aggressive)</option>
+              </select>
+            </div>
+            <div class="grid2">
+              <div class="field">
+                <label for="optDupScope">Duplicate scope</label>
+                <select id="optDupScope">
+                  <option value="all">Across all windows</option>
+                  <option value="per-window">Within each window</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optKeepPolicy">Which copy to keep</label>
+                <select id="optKeepPolicy">
+                  <option value="recent">Most recently used</option>
+                  <option value="loaded">Loaded over sleeping</option>
+                  <option value="oldest">Oldest / leftmost</option>
+                  <option value="newest">Newest / rightmost</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="check-grid">
+              <label class="chk"><input type="checkbox" id="optProtectPinned" checked /> Protect pinned</label>
+              <label class="chk"><input type="checkbox" id="optProtectActive" checked /> Protect active</label>
+              <label class="chk"><input type="checkbox" id="optProtectAudible" checked /> Protect audible</label>
+              <label class="chk"><input type="checkbox" id="optProtectGrouped" /> Protect grouped</label>
+              <label class="chk"><input type="checkbox" id="optPreferLoaded" checked /> Prefer loaded on tie</label>
+              <label class="chk"><input type="checkbox" id="optIncludeNewTabs" /> Dedupe blank/new tabs</label>
+            </div>
+
+            <details class="adv">
+              <summary>Advanced matching rules</summary>
+              <div class="field">
+                <label for="optIgnoreParams">Extra query params to ignore (space or comma separated)</label>
+                <input type="text" id="optIgnoreParams" placeholder="e.g. t list index ref_src" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label for="optExcludeDomains">Never auto-close these domains</label>
+                <input type="text" id="optExcludeDomains" placeholder="e.g. localhost mail.google.com" spellcheck="false" />
+              </div>
+            </details>
+
+            <div class="wb-cta">
+              <button type="button" class="primary" id="btnDryDedupe">Dry run duplicate cleanup</button>
+            </div>
+          </div>
+
+          <!-- Mode: Sort & Group -->
+          <div class="wb-panel" data-panel="organize" hidden>
+            <p id="groupSupportNote" class="inline-note" hidden>
+              Native tab groups are unavailable in this browser; tabs will still be arranged contiguously.
+            </p>
+            <div class="grid2">
+              <div class="field">
+                <label for="optGroupBy">Group tabs by</label>
+                <select id="optGroupBy">
+                  <option value="domain">Domain (github.com)</option>
+                  <option value="domain-keyword">Domain + keyword (notehd &amp; hdnote)</option>
+                  <option value="host">Exact host (docs.github.com)</option>
+                  <option value="prefix">URL prefix (reddit.com/r/rust)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optMinGroupSize">Min tabs per group</label>
+                <input type="number" id="optMinGroupSize" min="1" max="50" value="2" />
+              </div>
+            </div>
+
+            <div class="grid2">
+              <div class="field">
+                <label for="optSortGroupsBy">Order groups by</label>
+                <select id="optSortGroupsBy">
+                  <option value="count">Most tabs first</option>
+                  <option value="name">Alphabetical (A–Z)</option>
+                  <option value="keyword">Keyword / similar together</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optSortWithin">Sort inside groups</label>
+                <select id="optSortWithin">
+                  <option value="url">URL (A–Z)</option>
+                  <option value="domain">Domain (A–Z), then URL</option>
+                  <option value="title">Title (A–Z)</option>
+                  <option value="recent">Most recent first</option>
+                  <option value="keep">Keep existing order</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="check-grid">
+              <label class="chk"><input type="checkbox" id="optCollapseGroups" checked /> Collapse new groups</label>
+              <label class="chk"><input type="checkbox" id="optPreserveGroups" /> Keep existing groups</label>
+            </div>
+
+            <div class="field">
+              <label for="optConsolidateWin">Window handling</label>
+              <select id="optConsolidateWin">
+                <option value="">Keep each window separate</option>
+              </select>
+            </div>
+
+            <details class="adv" id="advOrganize">
+              <summary>Advanced sort &amp; group options</summary>
+              <div class="field">
+                <label for="optGroupKeywords">Domain keywords (used by Domain + keyword &amp; Keyword order)</label>
+                <input type="text" id="optGroupKeywords" placeholder="e.g. note, docs or notes: notehd, hdnote; dev: git, npm" spellcheck="false" />
+                <span class="hint-xs">Matches inside the domain. Use <code>group: kw1, kw2</code> for custom names (separate rules with <code>;</code>).</span>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label for="optKeywordScope">Keyword matches against</label>
+                  <select id="optKeywordScope">
+                    <option value="domain">Domain / host only</option>
+                    <option value="url">Domain + URL path</option>
+                    <option value="title-url">Domain + URL + title</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="optSingletonPlacement">Ungrouped tabs</label>
+                  <select id="optSingletonPlacement">
+                    <option value="end">Place after groups</option>
+                    <option value="start">Place before groups</option>
+                  </select>
+                </div>
+              </div>
+              <div class="check-grid">
+                <label class="chk"><input type="checkbox" id="optAutoClusterSimilar" checked /> Auto-pair similar domains</label>
+                <label class="chk"><input type="checkbox" id="optMergeKeywordGroups" checked /> Merge keyword matches</label>
+              </div>
+              <div class="field">
+                <label for="optGroupExcludeDomains">Never group these domains</label>
+                <input type="text" id="optGroupExcludeDomains" placeholder="e.g. localhost mail.google.com" spellcheck="false" />
+              </div>
+            </details>
+
+            <div class="wb-cta row-cta">
+              <button type="button" class="primary" id="btnDryGroup">Dry run group &amp; arrange</button>
+              <button type="button" id="btnDryUngroup">Dry run ungroup all</button>
+            </div>
+
+            <hr class="sep" />
+
+            <div class="grid2">
+              <div class="field">
+                <label for="optSortBy">Sort only (without grouping)</label>
+                <select id="optSortBy">
+                  <option value="domain">Domain (A–Z), then URL</option>
+                  <option value="domain-keyword">Domain + keyword (similar together)</option>
+                  <option value="domain-count">Biggest domains first</option>
+                  <option value="url">Full URL</option>
+                  <option value="title">Tab title</option>
+                  <option value="recent">Last accessed (newest)</option>
+                  <option value="oldest">Last accessed (oldest)</option>
+                  <option value="group-domain">Keep groups, then domain</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optSortDir">Direction</label>
+                <select id="optSortDir">
+                  <option value="asc">Ascending</option>
+                  <option value="desc">Descending</option>
+                </select>
+              </div>
+            </div>
+            <div class="wb-cta">
+              <button type="button" id="btnDrySort">Dry run rearrange / sort</button>
+            </div>
+          </div>
+
+          <!-- Mode: Cleanup & Sleep -->
+          <div class="wb-panel" data-panel="cleanup" hidden>
+            <div class="subhead">Close stale or matching tabs</div>
+            <div class="grid2">
+              <div class="field">
+                <label for="optStaleDays">Inactive for at least (days)</label>
+                <input type="number" id="optStaleDays" min="0" max="365" value="7" />
+              </div>
+              <div class="field">
+                <label for="optStaleQuery">Title / URL contains (optional)</label>
+                <input type="text" id="optStaleQuery" placeholder="e.g. search, docs" spellcheck="false" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="optStaleDomains">Limit to domains (optional)</label>
+              <input type="text" id="optStaleDomains" placeholder="e.g. reddit.com twitter.com" spellcheck="false" />
+            </div>
+            <label class="chk"><input type="checkbox" id="optStaleOnlySleeping" /> Only already-sleeping tabs</label>
+            <p class="hint-sm">Always respects your protection settings (pinned, active, audible, excluded domains).</p>
+            <div class="wb-cta">
+              <button type="button" class="primary" id="btnDryStale">Dry run stale cleanup</button>
+            </div>
+
+            <hr class="sep" />
+
+            <div class="subhead">Reclaim memory (unload / sleep tabs)</div>
+            <div class="field">
+              <label for="optSleepHours">Sleep loaded background tabs inactive for (hours; 0 = all)</label>
+              <input type="number" id="optSleepHours" min="0" max="720" value="4" />
+            </div>
+            <p class="hint-sm">Unloaded tabs stay in your tab strip and reload when clicked.</p>
+            <div class="wb-cta">
+              <button type="button" id="btnDrySleep">Dry run sleep tabs</button>
+            </div>
+          </div>
+
+          <!-- Mode: Combined Pipeline -->
+          <div class="wb-panel" data-panel="pipeline" hidden>
+            <p class="hint-sm">Simulate multiple operations together in order using your settings from the other tabs. Surviving tabs flow from one step to the next before anything touches your browser.</p>
+            <div class="pipe-steps">
+              <label class="pipe-step">
+                <input type="checkbox" id="pipeDedupe" checked />
+                <div>
+                  <strong>Close duplicates</strong>
+                  <span id="pipeDedupeDesc">Clean URL across all windows</span>
+                </div>
+              </label>
+              <label class="pipe-step">
+                <input type="checkbox" id="pipeStale" />
+                <div>
+                  <strong>Close stale tabs</strong>
+                  <span id="pipeStaleDesc">Inactive &gt; 7 days</span>
+                </div>
+              </label>
+              <label class="pipe-step">
+                <input type="checkbox" id="pipeGroup" checked />
+                <div>
+                  <strong>Sort &amp; group surviving tabs</strong>
+                  <span id="pipeGroupDesc">By domain (min 2, collapsed)</span>
+                </div>
+              </label>
+              <label class="pipe-step">
+                <input type="checkbox" id="pipeSortOnly" />
+                <div>
+                  <strong>Sort without native groups</strong>
+                  <span id="pipeSortDesc">Rearrange tabs in order</span>
+                </div>
+              </label>
+              <label class="pipe-step">
+                <input type="checkbox" id="pipeSleep" />
+                <div>
+                  <strong>Sleep inactive background tabs</strong>
+                  <span id="pipeSleepDesc">Inactive &gt; 4 hours</span>
+                </div>
+              </label>
+            </div>
+            <div class="wb-cta">
+              <button type="button" class="primary" id="btnDryPipeline">Dry run full pipeline</button>
+            </div>
+          </div>
+
+          <!-- Mode: Snapshots / Undo -->
+          <div class="wb-panel" data-panel="snapshots" hidden>
+            <div class="snap-head">
+              <p class="hint-sm">A backup snapshot is saved automatically before every apply. Restore closed tabs or a full session anytime.</p>
+              <div class="snap-bar">
+                <button type="button" id="btnSnapNow" class="small">Save snapshot now</button>
+                <label class="file-btn small">
+                  Import JSON
+                  <input type="file" id="importSnapFile" accept="application/json,.json" hidden />
+                </label>
+              </div>
+            </div>
+            <ul id="snapList" class="snap-list"></ul>
+            <p id="snapEmpty" class="empty center">No snapshots yet. Apply a plan or click "Save snapshot now".</p>
+          </div>
+
+          <!-- Dry-Run Preview Area -->
+          <section class="dryrun" id="dryRunBox" hidden aria-label="Dry-run preview">
+            <div class="dr-head">
+              <div class="dr-title">
+                <span class="dr-badge">Dry run</span>
+                <strong id="drHeadline">Preview ready</strong>
+              </div>
+              <button type="button" id="btnDrClear" class="icon-btn" title="Clear preview" aria-label="Clear preview">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+              </button>
+            </div>
+
+            <div class="dr-metrics" id="drMetrics"></div>
+            <div class="dr-warnings" id="drWarnings" hidden></div>
+            <div class="dr-stale" id="drStale" hidden>
+              Tabs changed since this dry run was calculated.
+              <button type="button" id="btnDrRefresh" class="link-btn">Recompute dry run</button>
+            </div>
+
+            <div class="dr-tabs" id="drTabs" role="tablist"></div>
+            <div class="dr-body" id="drBody"></div>
+
+            <div class="dr-progress" id="drProgress" hidden>
+              <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
+              <div class="prog-row">
+                <span id="progText">Working…</span>
+                <button type="button" id="btnCancelExec" class="small">Cancel</button>
+              </div>
+            </div>
+
+            <div class="dr-footer">
+              <button type="button" id="btnDrApply" class="primary">Apply plan</button>
+              <button type="button" id="btnDrRecompute">Re-run dry run</button>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <script src="tabops.js"></script>
+    <script src="tabs.js"></script>
+  </body>
+</html>

@@ -448,11 +448,94 @@ $("debugOpen").onclick = (e) => {
   window.close();
 };
 
+/** Tabs panel: live tab overview, top domains, and quick dry-run launchers. */
+async function loadTabsOverview() {
+  if (!globalThis.HurtleTabOps) return;
+  const openMgr = async (hash = "") => {
+    await api.runtime.sendMessage({ type: "open-tab-manager", hash }).catch(() => {
+      const base = api.runtime.getURL("tabs.html");
+      api.tabs.create({ url: hash ? `${base}#${hash}` : base });
+    });
+    window.close();
+  };
+  $("openTabMgr").addEventListener("click", () => openMgr());
+  $("quickDedupe").addEventListener("click", () => openMgr("view=duplicates&mode=dedupe&dry=dedupe"));
+  $("quickGroup").addEventListener("click", () => openMgr("mode=organize&dry=group"));
+  $("quickPipeline").addEventListener("click", () => openMgr("mode=pipeline&dry=pipeline"));
+
+  const render = async () => {
+    const [tabs, saved] = await Promise.all([
+      api.tabs.query({}).catch(() => []),
+      api.storage.local.get("tabMgrOpts").catch(() => ({})),
+    ]);
+    const opts = saved?.tabMgrOpts || {};
+    const s = HurtleTabOps.summarizeTabs(tabs, {
+      matchMode: opts.matchMode || "clean",
+      scope: opts.dupScope || "all",
+      keepPolicy: opts.keepPolicy || "recent",
+      protectPinned: opts.protectPinned !== false,
+      protectActive: opts.protectActive !== false,
+      protectAudible: opts.protectAudible !== false,
+      protectGrouped: !!opts.protectGrouped,
+      ignoreParams: opts.ignoreParams || "",
+      excludeDomains: opts.excludeDomains || "",
+    });
+    const el = $("tabsSummary");
+    el.replaceChildren();
+    const add = (strong, text) => {
+      if (el.childNodes.length) el.append(" · ");
+      const b = document.createElement("strong");
+      b.textContent = strong;
+      el.append(b, ` ${text}`);
+    };
+    add(s.total.toLocaleString(), s.total === 1 ? "tab" : "tabs");
+    add(String(s.windows), s.windows === 1 ? "window" : "windows");
+    add(String(s.domains), s.domains === 1 ? "domain" : "domains");
+    add(String(s.duplicateCount), "duplicates");
+    if (s.discarded > 0) add(String(s.discarded), "sleeping");
+
+    const dupBadge = $("quickDupCount");
+    dupBadge.textContent = s.duplicateCount ? `${s.duplicateCount} found` : "None";
+    dupBadge.className = s.duplicateCount ? "qbadge warn" : "qbadge";
+
+    const ul = $("topDomains");
+    ul.replaceChildren();
+    const top = s.topDomains.slice(0, 8);
+    $("topDomainsEmpty").hidden = top.length > 0;
+    for (const d of top) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const name = document.createElement("span");
+      name.className = "dname";
+      name.textContent = d.domain;
+      const cnt = document.createElement("span");
+      cnt.className = "dcnt";
+      cnt.textContent = `${d.count} ${d.count === 1 ? "tab" : "tabs"}`;
+      btn.append(name, cnt);
+      btn.addEventListener("click", () => openMgr(`q=${encodeURIComponent(d.domain)}`));
+      li.append(btn);
+      ul.append(li);
+    }
+  };
+
+  let loaded = false;
+  $("tab-tabs").addEventListener("click", () => {
+    loaded = true;
+    render();
+  });
+  // Refresh when switching via keyboard arrows too, and warm once in background.
+  setTimeout(() => {
+    if (!loaded) render();
+  }, 50);
+}
+
 initTabs();
 loadPrefs();
 loadHistory();
 loadOverlayState();
 loadOverlaySites();
 loadMedia();
+loadTabsOverview();
 loadApp();
 checkAccess();

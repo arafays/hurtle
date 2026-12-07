@@ -1,0 +1,344 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import vm from "node:vm";
+
+const src = readFileSync(resolve(import.meta.dirname, "../src/tabops.js"), "utf8");
+vm.runInThisContext(src, { filename: "tabops.js" });
+const Ops = globalThis.HurtleTabOps;
+
+const DAY = 86400 * 1000;
+const NOW = 1_760_000_000_000;
+
+function mkTab(id, url, extra = {}) {
+  return {
+    id,
+    windowId: 1,
+    index: id - 1,
+    url,
+    title: extra.title ?? `Tab ${id}`,
+    pinned: false,
+    active: false,
+    audible: false,
+    discarded: false,
+    groupId: -1,
+    lastAccessed: NOW - id * 60_000,
+    ...extra,
+  };
+}
+
+test("domainKey handles registrable domains, multi-part TLDs, host, and smart prefixes", () => {
+  assert.equal(Ops.domainKey("https://docs.github.com/en/actions", "domain"), "github.com");
+  assert.equal(Ops.domainKey("https://www.bbc.co.uk/news/world", "domain"), "bbc.co.uk");
+  assert.equal(Ops.domainKey("https://arafays.github.io/hurtle/", "domain"), "arafays.github.io");
+  assert.equal(Ops.domainKey("https://docs.github.com/en/actions", "host"), "docs.github.com");
+  assert.equal(Ops.domainKey("https://www.reddit.com/r/rust/comments/abc", "prefix"), "reddit.com/r/rust");
+  assert.equal(Ops.domainKey("https://github.com/rust-lang/rust/issues/1", "prefix"), "github.com/rust-lang");
+  assert.equal(Ops.domainKey("http://127.0.0.1:8080/api", "domain"), "127.0.0.1");
+  assert.equal(Ops.domainKey("chrome://settings/privacy", "domain"), "chrome://settings");
+});
+
+test("canonicalUrl supports exact, no-hash, clean, no-query, and domain modes", () => {
+  const a = "https://www.example.com/post/?utm_source=x&b=2&a=1#sec1";
+  const b = "http://example.com/post?a=1&b=2&fbclid=zzz#sec2";
+
+  assert.notEqual(Ops.canonicalUrl(a, { matchMode: "exact" }).key, Ops.canonicalUrl(b, { matchMode: "exact" }).key);
+  assert.equal(Ops.canonicalUrl(a, { matchMode: "clean" }).key, Ops.canonicalUrl(b, { matchMode: "clean" }).key);
+
+  const yt1 = "https://www.youtube.com/watch?v=abc123&t=42s";
+  const yt2 = "https://youtube.com/watch?v=abc123&t=99s&si=xyz";
+  // By default `t` is preserved so different timestamps aren't silently merged unless user ignores `t`.
+  assert.notEqual(Ops.canonicalUrl(yt1, { matchMode: "clean" }).key, Ops.canonicalUrl(yt2, { matchMode: "clean" }).key);
+  assert.equal(
+    Ops.canonicalUrl(yt1, { matchMode: "clean", ignoreParams: "t" }).key,
+    Ops.canonicalUrl(yt2, { matchMode: "clean", ignoreParams: "t" }).key,
+  );
+
+  // no-query merges different query params on same path
+  assert.equal(Ops.canonicalUrl(yt1, { matchMode: "no-query" }).key, Ops.canonicalUrl(yt2, { matchMode: "no-query" }).key);
+
+  // domain mode collapses same domain
+  assert.equal(
+    Ops.canonicalUrl("https://news.ycombinator.com/item?id=1", { matchMode: "domain" }).key,
+    Ops.canonicalUrl("https://news.ycombinator.com/newest", { matchMode: "domain" }).key,
+  );
+});
+
+test("findDuplicates respects keepPolicy, protections, scope, and selfTabId", () => {
+  const tabs = [
+    mkTab(1, "https://github.com/org/repo", { pinned: true, lastAccessed: NOW - 5 * DAY }),
+    mkTab(2, "https://www.github.com/org/repo?utm_source=mail#readme", { lastAccessed: NOW - 1000 }),
+    mkTab(3, "https://github.com/org/repo/", { windowId: 2, lastAccessed: NOW - 2000 }),
+    mkTab(4, "https://example.com/article", { lastAccessed: NOW - 3 * DAY, discarded: true }),
+    mkTab(5, "https://example.com/article#top", { lastAccessed: NOW - 1000, discarded: false }),
+    mkTab(6, "https://mail.google.com/mail/u/0/#inbox"),
+    mkTab(7, "https://mail.google.com/mail/u/0/#inbox"),
+    mkTab(8, "chrome-extension://id/tabs.html"),
+    mkTab(9, "chrome-extension://id/tabs.html"),
+  ];
+
+  const r = Ops.findDuplicates(tabs, {
+    matchMode: "clean",
+    scope: "all",
+    keepPolicy: "recent",
+    protectPinned: true,
+    excludeDomains: "mail.google.com",
+    selfTabId: 8,
+  });
+
+  // Tab 1 is pinned so tabs 2 & 3 close even though tab 2 is newer.
+  const closeIds = new Set(r.toClose.map((c) => c.tabId));
+  assert.ok(closeIds.has(2));
+  assert.ok(closeIds.has(3));
+  assert.ok(!closeIds.has(1));
+
+  // Tab 5 is more recent than tab 4 -> tab 4 closes.
+  assert.ok(closeIds.has(4));
+  assert.ok(!closeIds.has(5));
+
+  // mail.google.com is excluded -> neither 6 nor 7 closes.
+  assert.ok(!closeIds.has(6));
+  assert.ok(!closeIds.has(7));
+
+  // Per-window scope leaves tab 3 alone (it's the only copy in window 2).
+  const rw = Ops.findDuplicates(tabs, { matchMode: "clean", scope: "per-window", protectPinned: true });
+  const closeWin = new Set(rw.toClose.map((c) => c.tabId));
+  assert.ok(closeWin.has(2));
+  assert.ok(!closeWin.has(3));
+});
+
+test("planSort preserves pinned tabs and orders unpinned tabs cleanly", () => {
+  const tabs = [
+    mkTab(1, "https://z.com/", { pinned: true, index: 0 }),
+    mkTab(2, "https://zebra.com/a", { index: 1 }),
+    mkTab(3, "https://alpha.com/b", { index: 2 }),
+    mkTab(4, "https://alpha.com/a", { index: 3 }),
+  ];
+  const s = Ops.planSort(tabs, { sortBy: "domain", direction: "asc" });
+  assert.equal(s.windowPlans.length, 1);
+  assert.equal(s.windowPlans[0].startIndex, 1);
+  assert.deepEqual(s.windowPlans[0].orderedTabIds, [4, 3, 2]);
+  assert.equal(s.summary.movedCount, 2); // tab 3 stays at index 2
+});
+
+test("planGroups groups by domain/prefix with minGroupSize and deterministic colors", () => {
+  const tabs = [
+    mkTab(1, "https://pinned.example/", { pinned: true, index: 0 }),
+    mkTab(2, "https://github.com/a/1", { index: 1 }),
+    mkTab(3, "https://lonely.org/x", { index: 2 }),
+    mkTab(4, "https://github.com/a/2", { index: 3 }),
+    mkTab(5, "https://docs.github.com/b", { index: 4 }),
+    mkTab(6, "https://reddit.com/r/rust/1", { index: 5 }),
+    mkTab(7, "https://reddit.com/r/rust/2", { index: 6 }),
+  ];
+
+  const g = Ops.planGroups(tabs, { groupBy: "domain", minGroupSize: 2, collapseGroups: true, sortGroupsBy: "count" });
+  assert.equal(g.groups.length, 2);
+  assert.equal(g.groups[0].title, "github.com");
+  assert.equal(g.groups[0].tabIds.length, 3);
+  assert.equal(g.groups[0].collapsed, true);
+  assert.equal(g.groups[1].title, "reddit.com");
+  assert.equal(g.summary.singletonCount, 1);
+  // Deterministic color
+  assert.equal(g.groups[0].color, Ops.colorForKey("github.com"));
+
+  // Prefix grouping creates reddit.com/r/rust and github.com/a
+  const gp = Ops.planGroups(tabs, { groupBy: "prefix", minGroupSize: 2 });
+  const names = gp.groups.map((x) => x.title).sort();
+  assert.deepEqual(names, ["github.com/a", "reddit.com/r/rust"]);
+});
+
+test("planPipeline simulates closures before grouping and supports dry-run exemptions", () => {
+  const tabs = [
+    mkTab(1, "https://github.com/a/1", { index: 0, lastAccessed: NOW - 1000 }),
+    mkTab(2, "https://github.com/a/1?utm_campaign=x", { index: 1, lastAccessed: NOW - 5000 }),
+    mkTab(3, "https://github.com/a/2", { index: 2, lastAccessed: NOW - 2000 }),
+    mkTab(4, "https://old.example/page", { index: 3, lastAccessed: NOW - 10 * DAY }),
+  ];
+
+  const plan = Ops.planPipeline(
+    tabs,
+    { dedupe: true, closeStale: true, group: true },
+    { matchMode: "clean", olderThanDays: 7, now: NOW, groupBy: "domain", minGroupSize: 2 },
+  );
+
+  assert.equal(plan.summary.closeCount, 2); // tab 2 (dup) + tab 4 (stale)
+  assert.equal(plan.groups.length, 1);
+  assert.deepEqual(plan.groups[0].tabIds, [1, 3]);
+
+  // Exempting tab 4 via replan leaves 1 closure and keeps tab 4 in surviving plan
+  const replanned = Ops.planPipeline(
+    tabs,
+    { dedupe: true, closeStale: true, group: true },
+    { matchMode: "clean", olderThanDays: 7, now: NOW, groupBy: "domain", minGroupSize: 2, exemptCloseIds: [4] },
+  );
+  assert.equal(replanned.summary.closeCount, 1);
+  assert.equal(replanned.toClose[0].tabId, 2);
+
+  // Overriding which duplicate to keep flips the closure from tab 2 to tab 1
+  const key = plan.dedupe.clusters[0].key;
+  const flipped = Ops.findDuplicates(tabs, { matchMode: "clean", keepOverrides: { [key]: 2 } });
+  assert.equal(flipped.clusters[0].keep.id, 2);
+  assert.equal(flipped.toClose[0].tabId, 1);
+});
+
+test("scales smoothly to 1,500 tabs across multiple windows and days", () => {
+  const domains = Array.from({ length: 60 }, (_, i) => `site${i}.example.com`);
+  const tabs = [];
+  for (let i = 1; i <= 1500; i++) {
+    const page = i % 350; // guarantees 1,150 duplicates across days
+    const d = domains[page % domains.length];
+    const win = (i % 4) + 1;
+    const tracking = i % 3 === 0 ? `?utm_source=resume_${i % 5}` : "";
+    tabs.push(
+      mkTab(i, `https://${d}/article/${page}${tracking}`, {
+        windowId: win,
+        index: Math.floor(i / 4),
+        lastAccessed: NOW - (i % 14) * DAY,
+        discarded: i % 2 === 0,
+      }),
+    );
+  }
+
+  const t0 = performance.now();
+  const plan = Ops.planPipeline(
+    tabs,
+    { dedupe: true, group: true, discard: true },
+    { matchMode: "clean", groupBy: "domain", minGroupSize: 2, olderThanHours: 24, now: NOW },
+  );
+  const elapsed = performance.now() - t0;
+
+  assert.ok(plan.summary.closeCount > 1000, `expected >1000 duplicates, got ${plan.summary.closeCount}`);
+  assert.ok(plan.summary.groupCount > 0);
+  assert.ok(elapsed < 500, `expected 1500-tab pipeline under 500ms, took ${elapsed.toFixed(1)}ms`);
+});
+
+test("parseKeywordRules parses simple lists and named alias rules", () => {
+  assert.deepEqual(Ops.parseKeywordRules("note, docs"), [
+    { label: "note", patterns: ["note"] },
+    { label: "docs", patterns: ["docs"] },
+  ]);
+  assert.deepEqual(Ops.parseKeywordRules("Notes: notehd, hdnote; Dev = github, gitlab"), [
+    { label: "Notes", patterns: ["notehd", "hdnote"] },
+    { label: "Dev", patterns: ["github", "gitlab"] },
+  ]);
+});
+
+test("domain-keyword grouping & sorting places notehd and hdnote right next to each other", () => {
+  const tabs = [
+    mkTab(1, "https://alpha.com/home", { index: 0 }),
+    mkTab(2, "https://notehd.com/p1", { index: 1 }),
+    mkTab(3, "https://medium.com/post", { index: 2 }),
+    mkTab(4, "https://hdnote.com/p2", { index: 3 }),
+    mkTab(5, "https://notehd.com/p2", { index: 4 }),
+    mkTab(6, "https://zebra.com/end", { index: 5 }),
+  ];
+
+  // 1. Sort-only with domain-keyword (auto-clustering without explicit keywords)
+  const sortedAuto = Ops.planSort(tabs, { sortBy: "domain-keyword", direction: "asc" });
+  const orderedHostsAuto = sortedAuto.windowPlans[0].orderedTabs.map((t) => new URL(t.url).hostname);
+  assert.deepEqual(orderedHostsAuto, [
+    "alpha.com",
+    "medium.com",
+    "hdnote.com",
+    "notehd.com",
+    "notehd.com",
+    "zebra.com",
+  ]);
+
+  // 2. Group by domain-keyword with explicit keyword "note"
+  const groupedKw = Ops.planGroups(tabs, {
+    groupBy: "domain-keyword",
+    groupKeywords: "note",
+    minGroupSize: 2,
+  });
+  assert.equal(groupedKw.groups.length, 1);
+  assert.equal(groupedKw.groups[0].title, "note");
+  assert.deepEqual(groupedKw.groups[0].tabIds, [4, 2, 5]);
+
+  // 3. Group by domain-keyword with named alias and auto-cluster off
+  const groupedNamed = Ops.planGroups(tabs, {
+    groupBy: "domain-keyword",
+    groupKeywords: "My Notes: notehd, hdnote",
+    autoClusterSimilar: false,
+    minGroupSize: 2,
+  });
+  assert.equal(groupedNamed.groups.length, 1);
+  assert.equal(groupedNamed.groups[0].title, "My Notes");
+  assert.deepEqual(groupedNamed.groups[0].tabIds, [4, 2, 5]);
+
+  // 4. Keep separate domain groups (mergeKeywordGroups: false) while placing them adjacent
+  const unmerged = Ops.planGroups(
+    [
+      mkTab(1, "https://notehd.com/1", { index: 0 }),
+      mkTab(2, "https://notehd.com/2", { index: 1 }),
+      mkTab(3, "https://medium.com/1", { index: 2 }),
+      mkTab(4, "https://medium.com/2", { index: 3 }),
+      mkTab(5, "https://medium.com/3", { index: 4 }),
+      mkTab(6, "https://hdnote.com/1", { index: 5 }),
+      mkTab(7, "https://hdnote.com/2", { index: 6 }),
+    ],
+    {
+      groupBy: "domain-keyword",
+      groupKeywords: "note",
+      mergeKeywordGroups: false,
+      sortGroupsBy: "count",
+      minGroupSize: 2,
+    },
+  );
+  assert.deepEqual(
+    unmerged.groups.map((g) => g.title),
+    ["hdnote.com", "notehd.com", "medium.com"],
+  );
+
+  // 5. Standard domain grouping with sortGroupsBy: "keyword" also keeps hdnote.com & notehd.com adjacent
+  const domainByKw = Ops.planGroups(
+    [
+      mkTab(1, "https://notehd.com/1", { index: 0 }),
+      mkTab(2, "https://notehd.com/2", { index: 1 }),
+      mkTab(3, "https://medium.com/1", { index: 2 }),
+      mkTab(4, "https://medium.com/2", { index: 3 }),
+      mkTab(5, "https://hdnote.com/1", { index: 4 }),
+      mkTab(6, "https://hdnote.com/2", { index: 5 }),
+    ],
+    {
+      groupBy: "domain",
+      sortGroupsBy: "keyword",
+      minGroupSize: 2,
+    },
+  );
+  assert.deepEqual(
+    domainByKw.groups.map((g) => g.title),
+    ["medium.com", "hdnote.com", "notehd.com"],
+  );
+});
+
+test("auto-clustering avoids false positives and respects excludeDomains & singletonPlacement", () => {
+  const tabs = [
+    mkTab(1, "https://github.com/a", { index: 0 }),
+    mkTab(2, "https://gitlab.com/b", { index: 1 }),
+    mkTab(3, "https://facebook.com/c", { index: 2 }),
+    mkTab(4, "https://macbook.com/d", { index: 3 }),
+    mkTab(5, "https://google.com/e", { index: 4 }),
+    mkTab(6, "https://goodreads.com/f", { index: 5 }),
+    mkTab(7, "https://notehd.com/1", { index: 6 }),
+    mkTab(8, "https://hdnote.net/2", { index: 7 }),
+  ];
+
+  const g = Ops.planGroups(tabs, {
+    groupBy: "domain-keyword",
+    autoClusterSimilar: true,
+    minGroupSize: 2,
+    groupExcludeDomains: "github.com",
+    singletonPlacement: "start",
+  });
+
+  // Only notehd.com and hdnote.net cluster together (even across .com/.net TLDs)
+  assert.equal(g.groups.length, 1);
+  assert.equal(g.groups[0].title, "note");
+  assert.deepEqual(g.groups[0].tabIds, [8, 7]);
+  // Singletons placed before groups
+  assert.equal(g.windowPlans[0].orderedTabIds.at(-1), 7);
+  assert.equal(g.windowPlans[0].orderedTabIds.at(-2), 8);
+});

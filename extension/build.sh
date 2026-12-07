@@ -28,7 +28,7 @@ common() {
   "homepage_url": "https://arafays.github.io/hurtle/",
   "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
   "action": { "default_popup": "popup.html", "default_title": "Hurtle", "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" } },
-  "permissions": ["downloads", "nativeMessaging", "cookies", "storage", "contextMenus", "webRequest", "tabs"],
+  "permissions": ["downloads", "nativeMessaging", "cookies", "storage", "contextMenus", "webRequest", "tabs", "tabGroups"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{ "matches": ["<all_urls>"], "js": ["mediaui.js", "content.js"], "all_frames": true, "run_at": "document_idle" }],
 JSON

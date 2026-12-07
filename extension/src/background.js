@@ -850,5 +850,23 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "dialog-resolve":
       if (!/^pending:/.test(msg.key)) return reply(Promise.resolve({ ok: false, error: "forbidden" }));
       return reply(resolvePending(msg.key, msg.action, msg.choice));
+    case "open-tab-manager":
+      return reply(openTabManager(msg.hash || ""));
   }
 });
+
+/** Focus an existing Tab Manager tab if open, otherwise open a new one. */
+async function openTabManager(hash = "") {
+  const base = api.runtime.getURL("tabs.html");
+  const targetUrl = hash ? `${base}#${String(hash).replace(/^#/, "")}` : base;
+  const existing = (await api.tabs.query({})).find((t) => (t.url || "").startsWith(base));
+  if (existing) {
+    const update = { active: true };
+    if (hash) update.url = targetUrl;
+    await api.tabs.update(existing.id, update);
+    if (existing.windowId != null) await api.windows.update(existing.windowId, { focused: true }).catch(() => {});
+    return { ok: true, tabId: existing.id, reused: true };
+  }
+  const tab = await api.tabs.create({ url: targetUrl });
+  return { ok: true, tabId: tab.id, reused: false };
+}
