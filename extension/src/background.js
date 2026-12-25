@@ -7,6 +7,7 @@
 // state lives in storage.session so it survives the worker being unloaded.
 
 const api = globalThis.browser ?? globalThis.chrome;
+if (typeof importScripts === "function" && !globalThis.HurtleTabOps) importScripts("tabops.js");
 const HOST = "io.github.arafays.hurtle";
 const DEFAULTS = {
   enabled: true, // catch browser downloads
@@ -673,6 +674,32 @@ api.tabs.onUpdated.addListener((tabId, change) => {
   });
 });
 api.tabs.onRemoved.addListener((tabId) => api.storage.session.remove(`media:${tabId}`));
+
+// Tab Manager "Auto-close older duplicates": the tab that just loaded a URL stays, older copies close.
+let dupQueue = Promise.resolve();
+api.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (!change.url || tab?.discarded) return;
+  dupQueue = dupQueue.then(() => autoCloseDuplicates(tabId)).catch((e) => dlog("auto-close dup failed", { error: String(e) }, "debug"));
+});
+async function autoCloseDuplicates(tabId) {
+  const o = (await api.storage.local.get("tabMgrOpts")).tabMgrOpts || {};
+  if (!o.autoCloseDups || !globalThis.HurtleTabOps) return;
+  const tab = await api.tabs.get(tabId).catch(() => null);
+  if (!tab) return;
+  const all = await api.tabs.query({});
+  const { closeIds, activateNew } = HurtleTabOps.planAutoCloseDuplicates(tab, all, {
+    matchMode: o.matchMode || "clean",
+    scope: o.dupScope || "all",
+    protectPinned: o.protectPinned !== false,
+    protectAudible: o.protectAudible !== false,
+    protectGrouped: !!o.protectGrouped,
+    ignoreParams: o.ignoreParams || "",
+    excludeDomains: o.excludeDomains || "",
+  });
+  if (!closeIds.length) return;
+  if (activateNew) await api.tabs.update(tab.id, { active: true }).catch(() => {});
+  await api.tabs.remove(closeIds).catch(() => {});
+}
 
 // ---------- context menu ----------
 

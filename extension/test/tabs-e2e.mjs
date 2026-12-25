@@ -280,6 +280,36 @@ try {
     })()`,
   );
   check(adjacent.adjacent, `notehd & hdnote placed right next to each other (indices ${adjacent.i1}, ${adjacent.i2})`);
+
+  // Auto-close older duplicates: enable setting, open an existing localhost URL in a new tab,
+  // verify the older tab closes and the new tab stays.
+  const autoSetup = await evaluate(
+    swSession,
+    `(async () => {
+      const saved = (await chrome.storage.local.get('tabMgrOpts')).tabMgrOpts || {};
+      await chrome.storage.local.set({ tabMgrOpts: { ...saved, autoCloseDups: true } });
+      const tabs = await chrome.tabs.query({});
+      const existing = tabs.find(t => t.url && t.url.includes('localhost') && !t.pinned);
+      const created = await chrome.tabs.create({ url: existing.url, active: false });
+      return { url: existing.url, oldId: existing.id, newId: created.id };
+    })()`,
+  );
+  const autoResult = await until(
+    () =>
+      evaluate(
+        swSession,
+        `(async () => {
+          const matching = (await chrome.tabs.query({})).filter(t => t.url === ${JSON.stringify(autoSetup.url)});
+          return matching.length === 1 && matching[0].id === ${autoSetup.newId} ? matching : null;
+        })()`,
+      ),
+    8000,
+    "older duplicate tab auto-closed while new tab stayed",
+  );
+  check(
+    autoResult.length === 1 && autoResult[0].id === autoSetup.newId && autoResult[0].id !== autoSetup.oldId,
+    `auto-close older duplicate kept new tab #${autoSetup.newId} and closed old tab #${autoSetup.oldId}`,
+  );
 } finally {
   ws.close();
   chrome.kill("SIGTERM");

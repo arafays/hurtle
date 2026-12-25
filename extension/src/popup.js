@@ -462,6 +462,13 @@ async function loadTabsOverview() {
   $("quickDedupe").addEventListener("click", () => openMgr("view=duplicates&mode=dedupe&dry=dedupe"));
   $("quickGroup").addEventListener("click", () => openMgr("mode=organize&dry=group"));
   $("quickPipeline").addEventListener("click", () => openMgr("mode=pipeline&dry=pipeline"));
+  const autoCloseEl = $("autoCloseDups");
+  if (autoCloseEl) {
+    autoCloseEl.addEventListener("change", async () => {
+      const saved = (await api.storage.local.get("tabMgrOpts").catch(() => ({})))?.tabMgrOpts || {};
+      await api.storage.local.set({ tabMgrOpts: { ...saved, autoCloseDups: autoCloseEl.checked } }).catch(() => {});
+    });
+  }
 
   const render = async () => {
     const [tabs, saved] = await Promise.all([
@@ -469,6 +476,7 @@ async function loadTabsOverview() {
       api.storage.local.get("tabMgrOpts").catch(() => ({})),
     ]);
     const opts = saved?.tabMgrOpts || {};
+    if (autoCloseEl) autoCloseEl.checked = !!opts.autoCloseDups;
     const s = HurtleTabOps.summarizeTabs(tabs, {
       matchMode: opts.matchMode || "clean",
       scope: opts.dupScope || "all",

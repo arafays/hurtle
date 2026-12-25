@@ -690,6 +690,29 @@ globalThis.HurtleTabOps ??= (() => {
     };
   }
 
+  /** Older tabs that duplicate `newTab` and should close so `newTab` is the only copy. */
+  function planAutoCloseDuplicates(newTab, tabs, opts = {}) {
+    const url = newTab?.url || newTab?.pendingUrl || "";
+    if (!url || isNewTabUrl(url)) return { closeIds: [], activateNew: false };
+    const o = { ...opts, matchMode: opts.matchMode === "domain" ? "clean" : (opts.matchMode || "clean"), protectActive: false };
+    const key = canonicalUrl(url, o).key;
+    const closeIds = [];
+    let activateNew = false;
+    for (const t of tabs || []) {
+      if (t.id === newTab.id) continue;
+      const u = t.url || t.pendingUrl || "";
+      if (!u || isNewTabUrl(u)) continue;
+      if (!!t.incognito !== !!newTab.incognito) continue;
+      if ((t.cookieStoreId || "") !== (newTab.cookieStoreId || "")) continue;
+      if (o.scope === "per-window" && t.windowId !== newTab.windowId) continue;
+      if (canonicalUrl(u, o).key !== key) continue;
+      if (protectionReason(t, o)) continue;
+      closeIds.push(t.id);
+      if (t.active && t.windowId === newTab.windowId && !newTab.active) activateNew = true;
+    }
+    return { closeIds, activateNew };
+  }
+
   /** Compare two tabs for sorting/rearranging. */
   function makeTabComparator(tabs, opts = {}) {
     const sortBy = opts.sortBy || "domain";
@@ -1379,6 +1402,7 @@ globalThis.HurtleTabOps ??= (() => {
     colorForKey,
     protectionReason,
     findDuplicates,
+    planAutoCloseDuplicates,
     planSort,
     planGroups,
     planUngroupAll,

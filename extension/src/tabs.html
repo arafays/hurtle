@@ -120,6 +120,10 @@
           <!-- Mode: Duplicates -->
           <div class="wb-panel" data-panel="dedupe">
             <div class="field">
+              <label class="chk"><input type="checkbox" id="optAutoCloseDups" /> Auto-close older duplicates</label>
+              <p class="hint-sm">When a tab opens a page that's already open, the older tab closes and the new one stays. Uses the rules below.</p>
+            </div>
+            <div class="field">
               <label for="optMatchMode">URL matching rule</label>
               <select id="optMatchMode">
                 <option value="clean">Clean URL (ignore #hash, www, tracking params)</option>

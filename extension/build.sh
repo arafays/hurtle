@@ -59,7 +59,7 @@ JSON
   echo "{"
   common
   cat <<'JSON'
-  "background": { "scripts": ["background.js"] },
+  "background": { "scripts": ["tabops.js", "background.js"] },
   "browser_specific_settings": { "gecko": { "id": "hurtle@arafays.github.io", "strict_min_version": "142.0", "update_url": "https://arafays.github.io/hurtle/updates.json", "data_collection_permissions": { "required": ["none"] } } }
 }
 JSON

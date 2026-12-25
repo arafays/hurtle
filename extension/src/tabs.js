@@ -12,6 +12,7 @@ const MAX_SNAPS_BYTES = 3_000_000;
 const DAY_MS = 86400 * 1000;
 
 const DEFAULT_OPTS = {
+  autoCloseDups: false,
   matchMode: "clean",
   dupScope: "all",
   keepPolicy: "recent",
@@ -200,6 +201,7 @@ function getPlannerOpts() {
 }
 
 const OPT_BINDINGS = [
+  ["optAutoCloseDups", "autoCloseDups", "bool"],
   ["optMatchMode", "matchMode", "str"],
   ["optDupScope", "dupScope", "str"],
   ["optKeepPolicy", "keepPolicy", "str"],

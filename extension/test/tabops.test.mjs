@@ -342,3 +342,40 @@ test("auto-clustering avoids false positives and respects excludeDomains & singl
   assert.equal(g.windowPlans[0].orderedTabIds.at(-1), 7);
   assert.equal(g.windowPlans[0].orderedTabIds.at(-2), 8);
 });
+
+test("planAutoCloseDuplicates closes older duplicates and keeps new tab", () => {
+  const oldDup = mkTab(1, "https://www.a.com/x?utm_source=1");
+  const diffUrl = mkTab(2, "https://a.com/y");
+  const pinnedDup = mkTab(3, "https://a.com/x", { pinned: true });
+  const otherWinDup = mkTab(4, "https://a.com/x", { windowId: 2 });
+  const incogDup = mkTab(5, "https://a.com/x", { incognito: true });
+  const containerDup = mkTab(6, "https://a.com/x", { cookieStoreId: "firefox-container-1" });
+  const newTab = mkTab(10, "https://a.com/x", { active: true });
+
+  const all = [oldDup, diffUrl, pinnedDup, otherWinDup, incogDup, containerDup, newTab];
+
+  // Default: across all windows, clean match, protectPinned=true
+  const r1 = Ops.planAutoCloseDuplicates(newTab, all, { matchMode: "clean", scope: "all" });
+  assert.deepEqual(r1.closeIds, [1, 4]);
+  assert.equal(r1.activateNew, false);
+
+  // Per-window scope ignores other windows
+  const r2 = Ops.planAutoCloseDuplicates(newTab, all, { matchMode: "clean", scope: "per-window" });
+  assert.deepEqual(r2.closeIds, [1]);
+
+  // Blank new tab does nothing
+  const blankNew = mkTab(11, "chrome://newtab/");
+  const blankOld = mkTab(12, "chrome://newtab/");
+  assert.deepEqual(Ops.planAutoCloseDuplicates(blankNew, [blankOld, blankNew]), { closeIds: [], activateNew: false });
+
+  // matchMode: "domain" falls back to "clean" so a.com/y is NOT closed when opening a.com/x
+  const r3 = Ops.planAutoCloseDuplicates(newTab, [oldDup, diffUrl, newTab], { matchMode: "domain" });
+  assert.deepEqual(r3.closeIds, [1]);
+
+  // activateNew is true when the older duplicate is active in the same window and newTab is not active
+  const activeOld = mkTab(20, "https://a.com/x", { active: true, windowId: 1 });
+  const bgNew = mkTab(21, "https://a.com/x", { active: false, windowId: 1 });
+  const r4 = Ops.planAutoCloseDuplicates(bgNew, [activeOld, bgNew]);
+  assert.deepEqual(r4.closeIds, [20]);
+  assert.equal(r4.activateNew, true);
+});
