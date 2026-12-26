@@ -433,3 +433,89 @@ test("normalizeSnapshot validates imported files", () => {
   assert.ok(!("junk" in s.tabs[0]));
   assert.equal(s.tabs[0].group.color, "grey");
 });
+
+test("planSort keeps groups whole and sorts inside them", () => {
+  const tabs = [
+    mkTab(1, "https://z.com/", { index: 0 }),
+    mkTab(2, "https://m.com/2", { index: 1, groupId: 7 }),
+    mkTab(3, "https://b.com/1", { index: 2, groupId: 7 }),
+    mkTab(4, "https://a.com/", { index: 3 }),
+  ];
+  const [w] = Ops.planSort(tabs, { sortBy: "domain" }).windowPlans;
+  assert.deepEqual(w.blocks, [{ groupId: 7, tabIds: [3, 2] }, { tabIds: [4, 1] }]);
+  assert.deepEqual(Ops.planSort(tabs, { sortBy: "domain", singletonPlacement: "start" }).windowPlans[0].orderedTabIds, [4, 1, 3, 2]);
+});
+
+test("planGroups keeps existing groups and lets matching tabs join them", () => {
+  const tabs = [
+    mkTab(1, "https://github.com/a", { index: 0, groupId: 5 }),
+    mkTab(2, "https://jira.example.com/1", { index: 1, groupId: 5 }),
+    mkTab(3, "https://news.com/1", { index: 2, groupId: 6 }),
+    mkTab(4, "https://news.com/2", { index: 3 }),
+    mkTab(5, "https://docs.com/1", { index: 4 }),
+    mkTab(6, "https://docs.com/2", { index: 5 }),
+    mkTab(7, "https://work.com/", { index: 6 }),
+  ];
+  const opts = { preserveExistingGroups: true, groupsById: { 5: { title: "work.com", color: "red" }, 6: { title: "Reading", color: "pink" } }, sortGroupsBy: "current" };
+  const r = Ops.planGroups(tabs, opts);
+  // 4 joins by what the group holds, 7 by the group's title, even alone.
+  assert.deepEqual(r.windowPlans[0].blocks.map((b) => [b.groupId, b.title, b.tabIds]), [
+    [5, undefined, [1, 2, 7]],
+    [6, undefined, [3, 4]],
+    [null, "docs.com", [5, 6]],
+  ]);
+  assert.deepEqual([r.summary.groupCount, r.summary.joinedCount, r.summary.keptGroupCount, r.summary.ungroupCount], [1, 2, 2, 0]);
+
+  // A saved name is used, and a skipped key stays loose.
+  const named = Ops.planGroups(tabs, { ...opts, groupNames: { "docs.com": { title: "Docs", color: "cyan" } } });
+  assert.deepEqual(named.groups.filter((g) => g.groupId == null).map((g) => [g.title, g.color]), [["Docs", "cyan"]]);
+  const skipped = Ops.planGroups(tabs, { ...opts, skipGroupKeys: ["docs.com"] });
+  assert.equal(skipped.summary.groupCount, 0);
+  assert.equal(skipped.skippedGroups[0].key, "docs.com");
+});
+
+test("consolidating windows never crosses into private ones", () => {
+  const tabs = [mkTab(1, "https://a.com/1"), mkTab(2, "https://a.com/2", { windowId: 2 }), mkTab(3, "https://a.com/3", { windowId: 3, incognito: true })];
+  const r = Ops.planGroups(tabs, { consolidateToWindowId: 1 });
+  assert.deepEqual(r.windowPlans.map((w) => [w.windowId, w.orderedTabIds]), [[1, [1, 2]], [3, [3]]]);
+});
+
+test("realTabs counts a page once across Zen's windows, and changes nothing elsewhere", () => {
+  const zen = [
+    mkTab(1, "https://a.com/", { index: 1 }),
+    mkTab(2, "about:blank", { index: 2, discarded: true }),
+    mkTab(3, "https://a.com/", { index: 1, windowId: 2 }),
+    mkTab(4, "https://b.com/", { index: 2, windowId: 2 }),
+    mkTab(5, "https://b.com/", { index: 3, windowId: 2 }),
+  ];
+  const ids = (list, home) => Ops.realTabs(list, home).map((t) => t.id).sort();
+  assert.deepEqual(ids(zen, 1), [1, 4, 5]); // b is open twice in window 2: real duplicates
+  assert.deepEqual(ids(zen, 2), [3, 4, 5]);
+  // With a pinned tab the gap comes after it.
+  const pinned = [mkTab(8, "https://p.com/", { index: 0, pinned: true }), ...zen.slice(0, 2).map((t) => ({ ...t, index: t.index + 1 })), ...zen.slice(2)];
+  assert.deepEqual(ids(pinned, 1), [1, 4, 5, 8]);
+  // One window, or another browser: untouched.
+  const chrome = zen.map((t) => ({ ...t, index: t.index - 1 }));
+  assert.equal(Ops.realTabs(chrome, 1), chrome);
+  assert.equal(Ops.windowsShareTabs(zen.slice(0, 2)), false);
+  // Only one window is arranged there.
+  assert.deepEqual(Ops.planGroups(Ops.realTabs(zen, 1), { onlyWindowId: 1 }).windowPlans.map((w) => w.windowId), [1]);
+});
+
+test("planAutoGroup joins a matching group, or starts one with loose siblings", () => {
+  const tabs = [
+    mkTab(1, "https://a.com/1", { groupId: 5 }),
+    mkTab(2, "https://b.com/1"),
+    mkTab(3, "https://b.com/2", { windowId: 2 }),
+    mkTab(4, "https://a.com/2"),
+    mkTab(5, "https://b.com/3"),
+    mkTab(6, "https://c.com/"),
+  ];
+  const plan = (id, extra = {}) => Ops.planAutoGroup(tabs.find((t) => t.id === id), tabs, { groupsById: { 5: { title: "x" } }, ...extra });
+  assert.deepEqual(plan(4), { groupId: 5, tabIds: [4] });
+  assert.deepEqual(plan(5), { groupId: null, title: "b.com", color: Ops.colorForKey("b.com"), tabIds: [2, 5] });
+  assert.equal(plan(6), null);
+  assert.equal(plan(3), null); // alone in its window
+  assert.equal(plan(1), null); // already in a group
+  assert.equal(plan(4, { groupExcludeDomains: "a.com" }), null);
+});

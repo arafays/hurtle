@@ -12,6 +12,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { arrangeChecks } from "./arrange-checks.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const ext = join(root, "extension/dist/chrome");
@@ -407,6 +408,18 @@ try {
       chrome.windows.create = real;
     }`);
   check(dl.paused === false && dl.state !== "interrupted" && dl.pending === 0, `failed dialog hands the download back: ${JSON.stringify(dl)}`);
+
+  // ---------- grouping and order ----------
+  await send("Target.closeTarget", { targetId: mgrId });
+  const { targetId: arrId } = await send("Target.createTarget", { url: `chrome-extension://${chromeId}/tabs.html` });
+  const arr = await attach(arrId);
+  await send("Emulation.setDeviceMetricsOverride", { width: 1360, height: 860, deviceScaleFactor: 1, mobile: false }, arr);
+  await until(() => evaluate(arr, `state.selfTabId != null && state.allTabs.length > 0`), 5000, "Tab Manager");
+  await arrangeChecks({
+    run: (body) => evaluate(arr, `(async () => { ${body} })()`),
+    site: (host, path) => `http://${host}.localhost:${portHttp}${path}`,
+    check, until, sleep,
+  });
 
   // ---------- private windows (needs "Allow in Incognito", which restarts the extension) ----------
   const { targetId: extId } = await send("Target.createTarget", { url: "chrome://extensions/" });

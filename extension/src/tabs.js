@@ -3,6 +3,7 @@
 // and automatic pre-apply session snapshots with restore.
 const api = globalThis.browser ?? globalThis.chrome;
 const Ops = globalThis.HurtleTabOps;
+const Arrange = globalThis.HurtleArrange;
 const $ = (id) => document.getElementById(id);
 
 const OPTS_KEY = "tabMgrOpts";
@@ -29,7 +30,9 @@ const DEFAULT_OPTS = {
   sortGroupsBy: "count",
   sortWithin: "url",
   collapseGroups: true,
-  preserveGroups: false,
+  keepGroups: true,
+  autoGroup: false,
+  groupNames: {}, // names given in the preview: { key: { title, color } }
   consolidateWin: "",
   groupKeywords: "",
   keywordScope: "domain",
@@ -57,12 +60,12 @@ const state = {
   allTabs: [],
   windows: [],
   groupsById: {},
-  groupApiSupported: typeof api.tabs?.group === "function" && typeof api.tabGroups?.update === "function",
+  groupApiSupported: Arrange.groupsSupported,
   opts: { ...DEFAULT_OPTS },
 
   // Explorer state
   scope: "all", // "all" | "current" | String(windowId)
-  view: "domains", // "domains" | "prefix" | "windows" | "duplicates"
+  view: "domains", // "groups" | "domains" | "prefix" | "windows" | "duplicates"
   filter: "all", // "all" | "duplicates" | "stale" | "pinned" | "sleeping" | "audible" | "ungrouped"
   ageDays: 0,
   search: "",
@@ -87,9 +90,14 @@ const state = {
   dryLimit: 120,
   exemptCloseIds: new Set(),
   keepOverrides: {},
+  skipGroupKeys: new Set(),
   dryStale: false,
   executing: false,
   cancelExec: false,
+
+  undo: null, // { layout, closed } of the last change made here
+  editingGroup: null, // { id, title } while a group is renamed in the Groups view
+  drag: null, // { ids } or { groupId } while dragging in the Groups or Windows view
 
   // Snapshots
   snapshots: [],
@@ -174,19 +182,11 @@ function getPlannerOpts() {
     includeNewTabs: o.includeNewTabs,
     ignoreParams: o.ignoreParams,
     excludeDomains: o.excludeDomains,
-    groupBy: o.groupBy,
-    minGroupSize: Math.max(1, Number(o.minGroupSize) || 2),
-    sortGroupsBy: o.sortGroupsBy,
-    sortWithinGroup: o.sortWithin,
-    collapseGroups: o.collapseGroups,
-    preserveExistingGroups: o.preserveGroups,
-    consolidateToWindowId: o.consolidateWin ? Number(o.consolidateWin) : null,
-    groupKeywords: o.groupKeywords,
-    keywordScope: o.keywordScope,
-    singletonPlacement: o.singletonPlacement,
-    autoClusterSimilar: o.autoClusterSimilar,
-    mergeKeywordGroups: o.mergeKeywordGroups,
-    groupExcludeDomains: o.groupExcludeDomains,
+    ...Ops.groupingOptions(o),
+    groupsById: state.groupsById,
+    skipGroupKeys: [...state.skipGroupKeys],
+    onlyWindowId: state.sharedTabs ? state.selfWindowId : null,
+    consolidateToWindowId: o.consolidateWin && !state.sharedTabs ? Number(o.consolidateWin) : null,
     sortBy: o.sortBy,
     direction: o.sortDir,
     olderThanDays: Math.max(0, Number(o.staleDays) || 0),
@@ -218,7 +218,8 @@ const OPT_BINDINGS = [
   ["optSortGroupsBy", "sortGroupsBy", "str"],
   ["optSortWithin", "sortWithin", "str"],
   ["optCollapseGroups", "collapseGroups", "bool"],
-  ["optPreserveGroups", "preserveGroups", "bool"],
+  ["optKeepGroups", "keepGroups", "bool"],
+  ["optAutoGroup", "autoGroup", "bool"],
   ["optConsolidateWin", "consolidateWin", "str"],
   ["optGroupKeywords", "groupKeywords", "str"],
   ["optKeywordScope", "keywordScope", "str"],
@@ -264,6 +265,7 @@ api.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   const saved = changes[OPTS_KEY]?.newValue;
   if (!saved) return;
+  if (saved.groupNames && !dirtyOpts.has("groupNames")) state.opts.groupNames = saved.groupNames;
   let dups = false;
   for (const [id, key, kind] of OPT_BINDINGS) {
     if (!(key in saved) || dirtyOpts.has(key) || saved[key] === state.opts[key]) continue;
@@ -301,6 +303,8 @@ async function initOptions() {
   const saved = (await api.storage.local.get(OPTS_KEY))[OPTS_KEY];
   if (saved && typeof saved === "object") {
     state.opts = { ...DEFAULT_OPTS, ...saved };
+    // Up to 0.5.2; sorting now always keeps groups together.
+    if (state.opts.sortBy === "group-domain") state.opts.sortBy = "domain";
   }
   for (const [id, key, kind] of OPT_BINDINGS) {
     const el = $(id);
@@ -362,7 +366,8 @@ async function loadTabs() {
   ]);
   state.selfTabId = curTab?.id ?? null;
   state.selfWindowId = curTab?.windowId ?? null;
-  state.allTabs = tabs.sort((a, b) => (a.windowId - b.windowId) || (a.index - b.index));
+  state.sharedTabs = Ops.windowsShareTabs(tabs);
+  state.allTabs = Ops.realTabs(tabs, state.selfWindowId).sort((a, b) => (a.windowId - b.windowId) || (a.index - b.index));
   state.windows = wins;
   state.groupsById = {};
   for (const g of groups || []) state.groupsById[g.id] = g;
@@ -380,9 +385,23 @@ async function loadTabs() {
   }
 
   populateWindowSelectors();
+  populateGroupSelector();
   recomputeDerived();
   renderTopStats();
   renderExplorer();
+}
+
+function populateGroupSelector() {
+  const sel = $("bulkGroupTo");
+  const option = (value, text) => {
+    const o = document.createElement("option");
+    o.value = value;
+    o.textContent = text;
+    return o;
+  };
+  const groups = Object.values(state.groupsById).sort((a, b) => (a.title || "").localeCompare(b.title || ""));
+  sel.replaceChildren(option("", "Group…"), option("new", "New group"), option("none", "Remove from group"), ...groups.map((g) => option(String(g.id), `Add to ${g.title || "unnamed group"}`)));
+  sel.hidden = !state.groupApiSupported;
 }
 
 function populateWindowSelectors() {
@@ -531,7 +550,42 @@ function buildFlatRows() {
   const TAB_H = 44;
   const winNums = winNumberMap();
 
-  if (state.view === "duplicates") {
+  if (state.view === "groups") {
+    // The tab strip as it is: pinned tabs, groups and the loose tabs between them.
+    let sec = null;
+    for (const t of state.filteredTabs) {
+      const gid = t.groupId ?? -1;
+      const kind = t.pinned ? "pinned" : gid >= 0 ? "group" : "loose";
+      if (!sec || sec.windowId !== t.windowId || sec.kind !== kind || (kind === "group" && sec.groupId !== gid)) {
+        const g = state.groupsById[gid];
+        const key = kind === "group" ? `grp:${gid}` : `${kind}:${t.windowId}:${t.id}`;
+        sec = {
+          type: "group",
+          key,
+          kind,
+          groupId: kind === "group" ? gid : undefined,
+          windowId: t.windowId,
+          label: (kind === "group" ? g?.title || "Unnamed group" : kind === "pinned" ? "Pinned" : "Not grouped") + (state.windows.length > 1 ? ` · window ${winNums.get(t.windowId) || 1}` : ""),
+          color: kind === "group" ? g?.color || "grey" : undefined,
+          count: 0,
+          dupCloseCount: 0,
+          tabIds: [],
+          collapsed: state.collapsedGroups.has(key),
+          top: y,
+          height: GROUP_H,
+        };
+        rows.push(sec);
+        y += GROUP_H;
+      }
+      sec.count++;
+      sec.tabIds.push(t.id);
+      if (state.dupCloseIds.has(t.id)) sec.dupCloseCount++;
+      if (!sec.collapsed) {
+        rows.push({ type: "tab", tab: t, color: sec.color, winNum: winNums.get(t.windowId) || 1, top: y, height: TAB_H });
+        y += TAB_H;
+      }
+    }
+  } else if (state.view === "duplicates") {
     const allowedIds = new Set(state.filteredTabs.map((t) => t.id));
     for (const cl of state.dupInfo.clusters) {
       const members = [
@@ -700,7 +754,10 @@ function renderExplorer() {
   for (let i = start; i < state.flatRows.length; i++) {
     const row = state.flatRows[i];
     if (row.top > endY) break;
-    frag.append(row.type === "group" ? renderGroupRow(row) : renderTabRow(row, now, multiWin));
+    const el = row.type === "group" ? renderGroupRow(row) : renderTabRow(row, now, multiWin);
+    el.dataset.row = String(i);
+    el.draggable = canDrag(row);
+    frag.append(el);
   }
   container.replaceChildren(frag);
 }
@@ -721,6 +778,11 @@ function renderGroupRow(row) {
     el.append(dot);
   }
 
+  if (row.groupId !== undefined && state.editingGroup?.id === row.groupId) {
+    el.append(renderGroupEditor(row));
+    return el;
+  }
+
   const name = document.createElement("span");
   name.className = "group-name";
   name.textContent = row.label;
@@ -729,6 +791,23 @@ function renderGroupRow(row) {
 
   const acts = document.createElement("div");
   acts.className = "group-acts";
+  if (row.groupId !== undefined) {
+    const add = (text, title, fn) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.title = title;
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        fn();
+      });
+      acts.append(b);
+    };
+    add("Rename", "Change this group's name and color", () => editGroup(row.groupId));
+    add("Sort", "Sort the tabs in this group", () => sortOneGroup(row.groupId, row.label));
+    add("Ungroup", "Keep the tabs, remove the group", () =>
+      rearrange(`Ungrouped "${row.label}".`, () => api.tabs.ungroup(state.allTabs.filter((t) => t.groupId === row.groupId).map((t) => t.id))));
+  }
 
   const btnSel = document.createElement("button");
   btnSel.type = "button";
@@ -749,7 +828,7 @@ function renderGroupRow(row) {
   if (row.dupCloseCount > 0) {
     const btnDup = document.createElement("button");
     btnDup.type = "button";
-    btnDup.textContent = "Dry-run dedupe";
+    btnDup.textContent = "Preview dedupe";
     btnDup.title = "Preview closing duplicates in this section";
     btnDup.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -761,7 +840,7 @@ function renderGroupRow(row) {
   const btnClose = document.createElement("button");
   btnClose.type = "button";
   btnClose.className = "danger";
-  btnClose.textContent = "Dry-run close";
+  btnClose.textContent = "Preview close";
   btnClose.title = `Preview closing tabs in ${row.label}`;
   btnClose.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -792,6 +871,182 @@ function renderGroupRow(row) {
   return el;
 }
 
+const GROUP_COLORS = Ops.GROUP_COLORS;
+
+function editGroup(id) {
+  state.editingGroup = { id, title: state.groupsById[id]?.title || "", fresh: true };
+  renderExplorer();
+}
+
+/** Name field and color swatches in a group's header. State lives in editingGroup: rows are re-rendered on scroll. */
+function renderGroupEditor(row) {
+  const ed = state.editingGroup;
+  const box = document.createElement("div");
+  box.className = "group-edit";
+  box.addEventListener("click", (e) => e.stopPropagation());
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = ed.title;
+  input.placeholder = "Group name";
+  input.ariaLabel = "Group name";
+  input.addEventListener("input", () => (ed.title = input.value));
+  const finish = async (save) => {
+    state.editingGroup = null;
+    if (save) await api.tabGroups.update(ed.id, { title: ed.title.trim() }).catch((e) => showBanner("bad", `Not renamed: ${e?.message || e}`));
+    await loadTabs();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    finish(e.key === "Enter");
+  });
+  box.append(input);
+  for (const c of GROUP_COLORS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "swatch";
+    b.style.background = `var(--tg-${c})`;
+    b.title = c;
+    b.ariaLabel = `Color ${c}`;
+    b.setAttribute("aria-pressed", String(row.color === c));
+    b.addEventListener("click", async () => {
+      await api.tabGroups.update(ed.id, { color: c }).catch(() => {});
+      await loadTabs();
+    });
+    box.append(b);
+  }
+  const done = document.createElement("button");
+  done.type = "button";
+  done.className = "small primary";
+  done.textContent = "Done";
+  done.addEventListener("click", () => finish(true));
+  box.append(done);
+  requestAnimationFrame(() => {
+    if (!input.isConnected || document.activeElement?.matches("input, select, textarea")) return;
+    input.focus();
+    if (ed.fresh) input.select();
+    ed.fresh = false;
+  });
+  return box;
+}
+
+/** Run a change to the arrangement and offer to undo it. */
+async function rearrange(message, change) {
+  if (state.executing) return;
+  state.executing = true;
+  try {
+    const layout = await Arrange.capture(state.selfWindowId);
+    await change();
+    state.undo = { layout, closed: [] };
+    showBanner("ok", message, [{ label: "Undo", onClick: undoLast }]);
+  } catch (e) {
+    showBanner("bad", `Not done: ${e?.message || e}`);
+  } finally {
+    state.executing = false;
+  }
+  await loadTabs();
+}
+
+function sortOneGroup(groupId, label) {
+  const members = state.allTabs.filter((t) => t.groupId === groupId);
+  const plans = Ops.planSort(state.allTabs.filter((t) => t.windowId === members[0]?.windowId), getPlannerOpts()).windowPlans;
+  const sorted = plans.flatMap((w) => w.blocks).find((b) => b.groupId === groupId);
+  if (!sorted) return;
+  // Only this group's block: everything before it stays where it is.
+  return rearrange(`Sorted "${label}".`, () => Arrange.moveTabs(sorted.tabIds, { windowId: members[0].windowId, beforeId: tabAfter(members.at(-1))?.id ?? null, groupId }));
+}
+
+// ---------- Drag and drop (Groups and Windows views, which show the strip's order) ----------
+
+const stripTabs = (windowId) => state.allTabs.filter((t) => t.windowId === windowId);
+function tabAfter(tab) {
+  const strip = stripTabs(tab.windowId);
+  return strip[strip.findIndex((t) => t.id === tab.id) + 1];
+}
+
+function canDrag(row) {
+  if (state.view !== "groups" && state.view !== "windows") return false;
+  return row.type === "tab" ? !row.tab.pinned : row.groupId !== undefined && state.editingGroup?.id !== row.groupId;
+}
+
+/** What dropping here would do: { mark, windowId, beforeId, groupId } or null. */
+function dropTarget(el, clientY) {
+  const row = state.flatRows[Number(el?.dataset.row)];
+  if (!row || !state.drag) return null;
+  const box = el.getBoundingClientRect();
+  const part = (clientY - box.top) / box.height;
+  const tab = row.type === "tab" ? row.tab : state.allTabs.find((t) => t.id === row.tabIds[0]);
+  const { windowId } = tab;
+  if (tab.pinned || state.drag.incognito !== !!tab.incognito || (state.sharedTabs && state.drag.windowId !== windowId)) return null;
+  const members = tab.groupId >= 0 ? state.allTabs.filter((t) => t.groupId === tab.groupId) : null;
+
+  if (state.drag.groupId !== undefined) {
+    // A group lands beside whole groups, never inside one.
+    if (tab.groupId === state.drag.groupId || state.view === "windows") return null;
+    const after = part > 0.5 && row.type === "tab";
+    const first = members ? members[0] : tab;
+    const last = members ? members.at(-1) : tab;
+    return { mark: after ? "after" : "before", windowId, beforeId: after ? (tabAfter(last)?.id ?? null) : first.id };
+  }
+  if (row.type === "group") {
+    if (state.view === "windows") return { mark: "into", windowId, beforeId: null, groupId: -1 };
+    if (row.groupId !== undefined && part > 0.3) return { mark: "into", windowId, beforeId: undefined, groupId: row.groupId };
+    return { mark: "before", windowId, beforeId: members ? members[0].id : tab.id, groupId: -1 };
+  }
+  const after = part > 0.5;
+  return { mark: after ? "after" : "before", windowId, beforeId: after ? (tabAfter(tab)?.id ?? null) : tab.id, groupId: tab.groupId ?? -1 };
+}
+
+function clearDropMark() {
+  for (const el of document.querySelectorAll("[data-drop]")) delete el.dataset.drop;
+}
+
+{
+  const vp = $("listViewport");
+  vp.addEventListener("dragstart", (e) => {
+    const row = state.flatRows[Number(e.target.closest?.(".vrow")?.dataset.row)];
+    if (!row || !canDrag(row)) return;
+    if (row.type === "group") {
+      const first = state.allTabs.find((t) => t.id === row.tabIds[0]);
+      state.drag = { groupId: row.groupId, label: row.label, windowId: first?.windowId, incognito: !!first?.incognito };
+    } else {
+      // Dragging a selected tab takes the whole selection along, in strip order.
+      const sel = state.selectedIds.has(row.tab.id) ? selectedTabObjects().filter((t) => !t.pinned && !!t.incognito === !!row.tab.incognito) : [row.tab];
+      state.drag = { ids: sel.map((t) => t.id), windowId: row.tab.windowId, incognito: !!row.tab.incognito };
+    }
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", row.type === "group" ? row.label : row.tab.url || "");
+  });
+  vp.addEventListener("dragover", (e) => {
+    if (!state.drag) return;
+    const el = e.target.closest?.(".vrow");
+    const to = dropTarget(el, e.clientY);
+    clearDropMark();
+    if (!to) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    el.dataset.drop = to.mark;
+  });
+  vp.addEventListener("drop", (e) => {
+    const to = dropTarget(e.target.closest?.(".vrow"), e.clientY);
+    const drag = state.drag;
+    state.drag = null;
+    clearDropMark();
+    if (!to) return;
+    e.preventDefault();
+    if (drag.groupId !== undefined) rearrange(`Moved "${drag.label}".`, () => Arrange.moveGroup(drag.groupId, to));
+    else rearrange(`Moved ${drag.ids.length} tab${drag.ids.length === 1 ? "" : "s"}.`, () => Arrange.moveTabs(drag.ids, to));
+  });
+  // On the document: scrolling re-renders the rows, so the dragged one may be gone.
+  for (const type of ["dragend", "mouseup"]) {
+    document.addEventListener(type, () => {
+      state.drag = null;
+      clearDropMark();
+    });
+  }
+}
+
 function renderTabRow(row, now, multiWin) {
   const t = row.tab;
   const url = t.url || t.pendingUrl || "";
@@ -800,6 +1055,7 @@ function renderTabRow(row, now, multiWin) {
   const el = document.createElement("div");
   el.className = `vrow tab-row${isSel ? " selected" : ""}${t.discarded ? " is-sleeping" : ""}`;
   el.style.top = `${row.top}px`;
+  if (row.color && state.view === "groups") el.style.boxShadow = `inset 3px 0 var(--tg-${row.color})`;
 
   const chk = document.createElement("input");
   chk.type = "checkbox";
@@ -871,7 +1127,7 @@ function renderTabRow(row, now, multiWin) {
     }
   }
 
-  if (t.groupId != null && t.groupId >= 0 && state.groupsById[t.groupId]) {
+  if (state.view !== "groups" && t.groupId != null && t.groupId >= 0 && state.groupsById[t.groupId]) {
     const g = state.groupsById[t.groupId];
     const b = document.createElement("span");
     b.className = "badge";
@@ -1006,6 +1262,7 @@ async function focusTab(t) {
 function runDryRun(actions, title, subsetTabIds = null) {
   state.exemptCloseIds = new Set();
   state.keepOverrides = {};
+  state.skipGroupKeys = new Set();
   state.dryLimit = 120;
   state.dryActionSpec = { actions, title, subsetTabIds };
   computeDryRun();
@@ -1116,7 +1373,7 @@ function pickInitialDryTab() {
   const s = state.dryPlan?.summary;
   if (!s) return;
   if (s.closeCount > 0 || state.dryPlan.dedupe?.clusters?.length || state.dryPlan.allCustomClose?.length) state.dryActiveTab = "closures";
-  else if (s.groupCount > 0 || s.ungroupCount > 0) state.dryActiveTab = "groups";
+  else if (s.groupCount > 0 || s.joinedCount > 0 || s.ungroupCount > 0) state.dryActiveTab = "groups";
   else if (s.movedCount > 0) state.dryActiveTab = "moves";
   else if (s.discardCount > 0) state.dryActiveTab = "sleep";
   else state.dryActiveTab = "closures";
@@ -1130,7 +1387,7 @@ function renderDryRun() {
     return;
   }
   box.hidden = false;
-  $("drHeadline").textContent = state.dryActionSpec?.title || "Dry-run preview";
+  $("drHeadline").textContent = state.dryActionSpec?.title || "Preview";
   $("drStale").hidden = !state.dryStale;
 
   // Metrics strip
@@ -1144,7 +1401,8 @@ function renderDryRun() {
     metrics.append(sp);
   };
   if (s.closeCount > 0) addPill(`−${s.closeCount} close`, "close");
-  if (s.groupCount > 0) addPill(`${s.groupCount} groups (${s.groupedTabCount} tabs)`, "keep");
+  if (s.groupCount > 0) addPill(`${s.groupCount} ${plan.groups.some((g) => g.groupId != null) || s.keptGroupCount ? "new " : ""}group${s.groupCount === 1 ? "" : "s"} (${s.groupedTabCount} tabs)`, "keep");
+  if (s.joinedCount > 0) addPill(`+${s.joinedCount} to existing groups`, "keep");
   if (s.ungroupCount > 0) addPill(`${s.ungroupCount} ungroup`, "");
   if (s.movedCount > 0) addPill(`${s.movedCount} moved`, "");
   if (s.discardCount > 0) addPill(`${s.discardCount} sleep`, "sleep");
@@ -1170,7 +1428,7 @@ function renderDryRun() {
   tabsEl.replaceChildren();
   const defs = [
     ["closures", `Closures (${s.closeCount})`],
-    ["groups", `Groups (${s.groupCount}${s.ungroupCount ? ` / −${s.ungroupCount}` : ""})`],
+    ["groups", `Groups (${s.groupCount}${s.joinedCount ? ` / +${s.joinedCount}` : ""}${s.ungroupCount ? ` / −${s.ungroupCount}` : ""})`],
     ["moves", `Reorder (${s.movedCount})`],
     ["sleep", `Sleep (${s.discardCount})`],
   ];
@@ -1362,47 +1620,90 @@ function renderDryClosures(body, plan) {
 }
 
 function renderDryGroups(body, plan) {
-  if (!plan.groups.length && !plan.ungroupTabIds.length) {
+  const skipped = plan.group?.skippedGroups || [];
+  if (!plan.groups.length && !skipped.length && !plan.ungroupTabIds.length) {
     const p = document.createElement("p");
     p.className = "empty center";
     p.textContent = "No tab group changes in this plan.";
     body.append(p);
     return;
   }
-  if (plan.ungroupTabIds.length) {
+  const notes = [];
+  if (plan.groups.some((g) => g.groupId == null)) notes.push("Rename or recolor a group here and it keeps that next time. Uncheck one to leave its tabs loose.");
+  if (plan.ungroupTabIds.length) notes.push(`${plan.ungroupTabIds.length} tab${plan.ungroupTabIds.length === 1 ? "" : "s"} will be ungrouped.`);
+  for (const n of notes) {
     const note = document.createElement("p");
     note.className = "hint-sm";
-    note.textContent = `${plan.ungroupTabIds.length} tab${plan.ungroupTabIds.length === 1 ? "" : "s"} will be ungrouped.`;
+    note.textContent = n;
     body.append(note);
   }
   const winNums = winNumberMap();
-  for (const g of plan.groups.slice(0, state.dryLimit)) {
-    const det = document.createElement("details");
-    det.className = "dr-group-card";
-    const sum = document.createElement("summary");
-    const dot = document.createElement("span");
-    dot.className = "tg-dot";
-    dot.style.background = `var(--tg-${g.color})`;
-    const name = document.createElement("span");
-    name.className = "gr-name";
-    name.textContent = g.title;
+  const setName = (g, change) => {
+    const next = { title: g.title, color: g.color, ...change };
+    const names = { ...state.opts.groupNames };
+    if (!next.title || (next.title === g.key && next.color === Ops.colorForKey(g.key))) delete names[g.key];
+    else names[g.key] = next;
+    state.opts.groupNames = names;
+    persistOpts("groupNames");
+    computeDryRun();
+  };
+  for (const g of [...plan.groups, ...skipped].slice(0, state.dryLimit)) {
+    const isNew = g.groupId == null;
+    const card = document.createElement("div");
+    card.className = `dr-group-card${g.skipped ? " exempt" : ""}`;
+    const hd = document.createElement("div");
+    hd.className = "dr-group-hd";
+
+    const keys = isNew ? [g.key] : g.joinKeys;
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = !g.skipped;
+    chk.title = isNew ? "Make this group" : "Let these tabs join this group";
+    chk.ariaLabel = chk.title;
+    chk.addEventListener("change", () => {
+      for (const k of keys) chk.checked ? state.skipGroupKeys.delete(k) : state.skipGroupKeys.add(k);
+      computeDryRun();
+    });
+    hd.append(chk);
+
+    if (isNew && !g.skipped) {
+      const color = document.createElement("button");
+      color.type = "button";
+      color.className = "swatch";
+      color.style.background = `var(--tg-${g.color})`;
+      color.title = `${g.color}: click for the next color`;
+      color.ariaLabel = `Group color: ${g.color}`;
+      color.addEventListener("click", () => setName(g, { color: GROUP_COLORS[(GROUP_COLORS.indexOf(g.color) + 1) % GROUP_COLORS.length] }));
+      const name = document.createElement("input");
+      name.type = "text";
+      name.className = "gr-name";
+      name.value = g.title;
+      name.ariaLabel = "Group name";
+      name.addEventListener("change", () => setName(g, { title: name.value.trim() || g.key }));
+      hd.append(color, name);
+    } else {
+      const dot = document.createElement("span");
+      dot.className = "tg-dot";
+      dot.style.background = `var(--tg-${g.color})`;
+      const name = document.createElement("span");
+      name.className = "gr-name";
+      name.textContent = g.title || "Unnamed group";
+      hd.append(dot, name);
+    }
     const cnt = document.createElement("span");
     cnt.className = "badge";
-    cnt.textContent = `${g.tabs.length} tabs${state.windows.length > 1 ? ` · W${winNums.get(g.windowId) || 1}` : ""}`;
-    sum.append(dot, name, cnt);
-    if (g.collapsed) {
-      const col = document.createElement("span");
-      col.className = "badge";
-      col.textContent = "collapsed";
-      sum.append(col);
-    }
-    det.append(sum);
+    cnt.textContent = `${isNew ? `${g.tabs.length} tabs` : `+${g.joinCount} joining`}${state.windows.length > 1 ? ` · W${winNums.get(g.windowId) || 1}` : ""}`;
+    hd.append(cnt);
+    card.append(hd);
 
+    const det = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "Show tabs";
     const ul = document.createElement("ul");
     ul.className = "dr-group-list";
     for (const t of g.tabs.slice(0, 40)) {
       const li = document.createElement("li");
-      li.textContent = t.title || t.url;
+      li.textContent = `${!isNew && t.groupId !== g.groupId ? "+ " : ""}${t.title || t.url}`;
       li.title = t.url;
       ul.append(li);
     }
@@ -1411,8 +1712,9 @@ function renderDryGroups(body, plan) {
       li.textContent = `…and ${g.tabs.length - 40} more tabs`;
       ul.append(li);
     }
-    det.append(ul);
-    body.append(det);
+    det.append(sum, ul);
+    card.append(det);
+    body.append(card);
   }
 }
 
@@ -1524,14 +1826,14 @@ async function applyDryRunPlan() {
   $("btnDrRecompute").disabled = true;
 
   const summary = { closed: 0, moved: 0, grouped: 0, ungrouped: 0, slept: 0, errors: 0 };
-  let backupSnap = null;
 
   try {
     // 1. Auto-save a backup snapshot before modifying anything. No backup, no changes.
-    setProgress(5, "Saving automatic backup snapshot…");
+    // (An arrangement alone needs none: undo below puts it back.)
+    setProgress(5, "Saving automatic backup…");
     const closedTabObjects = plan.toClose.map((c) => c.tab).filter((t) => t && t.id !== state.selfTabId);
     try {
-      backupSnap = await saveSnapshot({
+      if (closedTabObjects.length) await saveSnapshot({
         label: `Before: ${state.dryActionSpec?.title || "Tab operation"}`,
         closedTabs: closedTabObjects,
         kind: "auto",
@@ -1541,6 +1843,8 @@ async function applyDryRunPlan() {
       showBanner("bad", `Nothing was changed: the backup snapshot could not be saved (${e?.message || e}). Deleting old snapshots frees space.`);
       return;
     }
+
+    const layout = await Arrange.capture(state.selfWindowId);
 
     // 2. Close tabs in chunks of 50 (never closing selfTabId).
     const closeIds = plan.toClose.map((c) => c.tabId).filter((id) => id !== state.selfTabId);
@@ -1561,100 +1865,29 @@ async function applyDryRunPlan() {
       }
     }
 
-    // Refresh live tab IDs before moving/grouping so we never reference closed/missing tabs.
     const liveIdsNow = new Set((await api.tabs.query({})).map((t) => t.id));
 
-    // 3. Ungroup tabs if requested or rebuilding groups.
-    const toUngroup = [];
-    if (plan.actions.ungroupAll) {
-      toUngroup.push(...plan.ungroupTabIds.filter((id) => liveIdsNow.has(id)));
-    } else if (plan.actions.group && !plan.options.preserveExistingGroups) {
-      // Clear existing groups on unpinned tabs we are reorganizing so browser group constraints don't block moves.
-      for (const wp of plan.windowPlans) {
-        for (const t of wp.orderedTabs) {
-          if (liveIdsNow.has(t.id) && t.groupId != null && t.groupId >= 0) toUngroup.push(t.id);
-        }
-      }
-    } else if (plan.ungroupTabIds.length) {
-      toUngroup.push(...plan.ungroupTabIds.filter((id) => liveIdsNow.has(id)));
-    }
-
-    const uniqueUngroup = [...new Set(toUngroup)];
-    if (uniqueUngroup.length && typeof api.tabs?.ungroup === "function" && !state.cancelExec) {
-      setProgress(45, `Ungrouping ${uniqueUngroup.length} tabs…`);
-      for (let i = 0; i < uniqueUngroup.length; i += 80) {
+    // 3. Groups and order.
+    if (plan.actions.ungroupAll && !state.cancelExec) {
+      const ids = plan.ungroupTabIds.filter((id) => liveIdsNow.has(id));
+      setProgress(45, `Ungrouping ${ids.length} tabs…`);
+      for (let i = 0; i < ids.length; i += 80) {
         if (state.cancelExec) break;
-        const batch = uniqueUngroup.slice(i, i + 80);
-        try {
-          await api.tabs.ungroup(batch);
-          summary.ungrouped += batch.length;
-        } catch {
-          for (const id of batch) {
-            await api.tabs.ungroup(id).then(() => summary.ungrouped++, () => {});
-          }
-        }
-        await tick();
+        const batch = ids.slice(i, i + 80);
+        await api.tabs.ungroup(batch).then(() => (summary.ungrouped += batch.length), () => (summary.errors += batch.length));
       }
+    } else if (!state.cancelExec) {
+      const windows = plan.windowPlans.filter((w) => w.changed || plan.actions.group);
+      const r = await Arrange.apply(windows, {
+        onProgress: (f) => setProgress(45 + Math.round(f * 45), "Arranging tabs…"),
+        cancelled: () => state.cancelExec,
+      });
+      summary.grouped = r.created;
+      summary.errors += r.errors;
+      summary.moved = plan.summary.movedCount;
     }
 
-    // 4. Move / rearrange tabs per window in target order.
-    if (plan.windowPlans.length && !state.cancelExec) {
-      const totalMoves = plan.windowPlans.reduce((s, w) => s + w.orderedTabIds.length, 0);
-      let done = 0;
-      for (const wp of plan.windowPlans) {
-        if (state.cancelExec) break;
-        if (!wp.changed && !plan.actions.group) continue;
-        const ids = wp.orderedTabIds.filter((id) => liveIdsNow.has(id));
-        if (!ids.length) continue;
-
-        // Recompute current pinned count in target window so index is always valid.
-        const winTabs = await api.tabs.query({ windowId: wp.windowId }).catch(() => []);
-        const pinnedCount = winTabs.filter((t) => t.pinned).length;
-
-        for (let i = 0; i < ids.length; i += 60) {
-          if (state.cancelExec) break;
-          const batch = ids.slice(i, i + 60);
-          setProgress(52 + Math.round((done / Math.max(1, totalMoves)) * 23), `Arranging tabs (${done}/${totalMoves})…`);
-          try {
-            await api.tabs.move(batch, { windowId: wp.windowId, index: pinnedCount + i });
-            summary.moved += batch.length;
-          } catch {
-            for (let j = 0; j < batch.length; j++) {
-              await api.tabs.move(batch[j], { windowId: wp.windowId, index: pinnedCount + i + j }).then(() => summary.moved++, () => summary.errors++);
-            }
-          }
-          done += batch.length;
-          await tick();
-        }
-      }
-    }
-
-    // 5. Create native browser tab groups.
-    if (plan.groups.length && state.groupApiSupported && !state.cancelExec) {
-      const activeIds = new Set((await api.tabs.query({ active: true })).map((t) => t.id));
-      for (let i = 0; i < plan.groups.length; i++) {
-        if (state.cancelExec) break;
-        const g = plan.groups[i];
-        const ids = g.tabIds.filter((id) => liveIdsNow.has(id));
-        if (!ids.length) continue;
-        setProgress(76 + Math.round((i / plan.groups.length) * 16), `Grouping "${g.title}" (${i + 1}/${plan.groups.length})…`);
-        try {
-          const groupId = await api.tabs.group({ tabIds: ids });
-          const containsActive = ids.some((id) => activeIds.has(id));
-          await api.tabGroups.update(groupId, {
-            title: g.title,
-            color: g.color,
-            collapsed: g.collapsed && !containsActive,
-          }).catch(() => {});
-          summary.grouped++;
-        } catch {
-          summary.errors++;
-        }
-        await tick();
-      }
-    }
-
-    // 6. Sleep (discard) background tabs.
+    // 4. Sleep (discard) background tabs.
     if (plan.toDiscard.length && typeof api.tabs?.discard === "function" && !state.cancelExec) {
       const ids = plan.toDiscard.map((d) => d.tabId).filter((id) => liveIdsNow.has(id) && id !== state.selfTabId);
       for (let i = 0; i < ids.length; i += 15) {
@@ -1669,20 +1902,18 @@ async function applyDryRunPlan() {
     setProgress(100, "Done");
     const parts = [];
     if (summary.closed) parts.push(`closed ${summary.closed} tabs`);
-    if (summary.grouped) parts.push(`created ${summary.grouped} groups`);
+    if (summary.grouped) parts.push(`created ${summary.grouped} group${summary.grouped === 1 ? "" : "s"}`);
+    if (plan.summary.joinedCount) parts.push(`added ${plan.summary.joinedCount} tab${plan.summary.joinedCount === 1 ? "" : "s"} to existing groups`);
     if (summary.ungrouped && plan.actions.ungroupAll) parts.push(`ungrouped ${summary.ungrouped} tabs`);
-    if (summary.moved && !summary.grouped) parts.push(`rearranged tabs`);
+    if (summary.moved && !summary.grouped && !plan.summary.joinedCount) parts.push(`rearranged tabs`);
     if (summary.slept) parts.push(`put ${summary.slept} tabs to sleep`);
     const verb = state.cancelExec ? "Stopped early" : "Applied plan";
     const msg = `${verb}: ${parts.length ? parts.join(", ") : "no changes"}${summary.errors ? ` (${summary.errors} skipped)` : ""}.`;
 
     const actions = [];
-    if (backupSnap.closedCount > 0 && summary.closed > 0) {
-      actions.push({
-        label: `Restore ${Math.min(summary.closed, backupSnap.closedCount)} closed tabs`,
-        primary: true,
-        onClick: () => restoreClosedFromSnapshot(backupSnap.id),
-      });
+    if (summary.closed || summary.moved || summary.grouped || summary.ungrouped) {
+      state.undo = { layout, closed: closedTabObjects };
+      actions.push({ label: "Undo", primary: true, onClick: undoLast });
     }
     showBanner(state.cancelExec ? "warn" : "ok", msg, actions);
 
@@ -1698,6 +1929,43 @@ async function applyDryRunPlan() {
     $("drProgress").hidden = true;
     $("btnDrRecompute").disabled = false;
   }
+}
+
+/** Take back the last change made here: reopen what it closed, then restore order and groups. */
+async function undoLast() {
+  const u = state.undo;
+  if (!u || state.executing) return;
+  state.undo = null;
+  state.executing = true;
+  showBanner("", "Undoing…");
+  try {
+    const open = new Set((await api.tabs.query({})).map((t) => t.id));
+    const windows = new Set((await api.windows.getAll({})).map((w) => w.id));
+    // Private tabs come back too, but only into their own window.
+    const gone = u.closed.filter((t) => !open.has(t.id) && t.url && !Ops.isInternalUrl(t.url) && (!t.incognito || windows.has(t.windowId)));
+    const reopened = new Map();
+    const reopen = async (created) => {
+      for (const t of gone) {
+        const props = { url: t.url, active: false, pinned: !!t.pinned };
+        if (windows.has(t.windowId)) props.windowId = t.windowId;
+        if (t.cookieStoreId) props.cookieStoreId = t.cookieStoreId;
+        const tab = await api.tabs.create(props).catch(() => null);
+        if (!tab) continue;
+        reopened.set(t.id, tab.id);
+        await created(tab);
+      }
+    };
+    if (gone.length) await withAutoClosePaused(reopen);
+    const r = await Arrange.undo(u.layout, reopened);
+    const missing = u.closed.filter((t) => !open.has(t.id)).length - reopened.size;
+    const notes = [reopened.size ? `${reopened.size} tab${reopened.size === 1 ? "" : "s"} reopened` : "", missing > 0 ? `${missing} couldn't be reopened` : "", r.errors ? `${r.errors} couldn't be moved` : ""].filter(Boolean);
+    showBanner(missing > 0 || r.errors ? "warn" : "ok", `Undone${notes.length ? `: ${notes.join(", ")}` : ""}.`);
+  } catch (e) {
+    showBanner("bad", `Undo stopped: ${e?.message || e}`);
+  } finally {
+    state.executing = false;
+  }
+  await loadTabs();
 }
 
 // ---------- Snapshots & Export / Import ----------
@@ -1915,30 +2183,40 @@ $("btnBulkSleep").addEventListener("click", async () => {
   await loadTabs();
 });
 
-$("btnBulkGroup").addEventListener("click", async () => {
-  if (!state.groupApiSupported) return showBanner("warn", "Native tab groups are not supported in this browser.");
+$("bulkGroupTo").addEventListener("change", async () => {
+  const to = $("bulkGroupTo").value;
+  $("bulkGroupTo").value = "";
   const tabs = selectedTabObjects().filter((t) => !t.pinned && t.id !== state.selfTabId);
-  if (!tabs.length) return;
-  const byWin = new Map();
-  for (const t of tabs) {
-    let arr = byWin.get(t.windowId);
-    if (!arr) {
-      arr = [];
-      byWin.set(t.windowId, arr);
+  if (!to || !tabs.length) return;
+  const n = `${tabs.length} tab${tabs.length === 1 ? "" : "s"}`;
+  const ids = tabs.map((t) => t.id);
+  if (to === "none") {
+    await rearrange(`Took ${n} out of their groups.`, () => api.tabs.ungroup(ids));
+  } else if (to === "new") {
+    let last = null;
+    await rearrange(`Grouped ${n}.`, async () => {
+      for (const windowId of new Set(tabs.map((t) => t.windowId))) {
+        const own = tabs.filter((t) => t.windowId === windowId);
+        const keys = new Set(own.map((t) => Ops.domainKey(t.url || t.pendingUrl, "domain")));
+        const title = keys.size === 1 ? [...keys][0] : "";
+        last = await api.tabs.group({ tabIds: own.map((t) => t.id), createProperties: { windowId } });
+        await api.tabGroups.update(last, { title, color: Ops.colorForKey(title || String(last)) });
+      }
+    });
+    // Name it right away.
+    if (last != null) {
+      setView("groups");
+      editGroup(last);
     }
-    arr.push(t);
+  } else {
+    const groupId = Number(to);
+    const members = state.allTabs.filter((t) => t.groupId === groupId);
+    const fits = tabs.filter((t) => !!t.incognito === !!members[0]?.incognito).map((t) => t.id);
+    await rearrange(`Added ${n} to "${state.groupsById[groupId]?.title || "Unnamed group"}".`, () => Arrange.moveTabs(fits, { windowId: members[0].windowId, groupId }));
   }
-  let created = 0;
-  for (const [, list] of byWin.entries()) {
-    const label = Ops.domainKey(list[0].url || list[0].pendingUrl, "domain");
-    try {
-      const gid = await api.tabs.group({ tabIds: list.map((t) => t.id) });
-      await api.tabGroups.update(gid, { title: label, color: Ops.colorForKey(label) }).catch(() => {});
-      created++;
-    } catch {}
-  }
-  showBanner("ok", `Grouped ${tabs.length} tabs into ${created} group${created === 1 ? "" : "s"}.`);
-  await loadTabs();
+  state.selectedIds.clear();
+  updateSelectionBar();
+  renderExplorer();
 });
 
 $("btnBulkMoveWin").addEventListener("click", async () => {
@@ -1993,16 +2271,15 @@ $("ageFilter").addEventListener("change", () => {
   renderExplorer();
 });
 
+function setView(view) {
+  state.view = view;
+  for (const b of document.querySelectorAll("#viewTabs button")) b.setAttribute("aria-selected", String(b.dataset.view === view));
+  $("listViewport").scrollTop = 0;
+  buildFlatRows();
+  renderExplorer();
+}
 for (const btn of document.querySelectorAll("#viewTabs button")) {
-  btn.addEventListener("click", () => {
-    state.view = btn.dataset.view;
-    for (const b of document.querySelectorAll("#viewTabs button")) {
-      b.setAttribute("aria-selected", String(b === btn));
-    }
-    $("listViewport").scrollTop = 0;
-    buildFlatRows();
-    renderExplorer();
-  });
+  btn.addEventListener("click", () => setView(btn.dataset.view));
 }
 
 for (const btn of document.querySelectorAll("#filterChips button")) {
@@ -2057,15 +2334,34 @@ for (const b of document.querySelectorAll("#wbTabs button")) {
 
 // Dry-run action buttons
 $("btnDryDedupe").addEventListener("click", () => runDryRun({ dedupe: true }, "Close duplicate tabs"));
-$("btnDryGroup").addEventListener("click", () => {
-  const label = state.opts.groupBy === "domain-keyword" ? "domain + keyword" : state.opts.groupBy;
-  runDryRun({ group: true }, `Group & arrange by ${label}`);
-});
-$("btnDryUngroup").addEventListener("click", () => runDryRun({ ungroupAll: true }, "Ungroup all tabs"));
-$("btnDrySort").addEventListener("click", () => {
-  const label = state.opts.sortBy === "domain-keyword" ? "domain + keyword" : state.opts.sortBy;
-  runDryRun({ sort: true }, `Sort tabs by ${label}`);
-});
+function groupTitle() {
+  return `Group tabs by ${state.opts.groupBy === "domain-keyword" ? "domain + keyword" : state.opts.groupBy}`;
+}
+function sortTitle() {
+  return `Sort tabs by ${state.opts.sortBy === "domain-keyword" ? "domain + keyword" : state.opts.sortBy}`;
+}
+/** Arrange without the preview: nothing closes, and the banner offers Undo. */
+async function arrangeNow(actions, title) {
+  if (state.executing) return;
+  await loadTabs();
+  runDryRun(actions, title);
+  if (state.dryPlan.summary.hasChanges) return applyDryRunPlan();
+  $("btnDrClear").click();
+  showBanner("", "Nothing to change: the tabs are already arranged this way.");
+}
+async function collapseAll(collapsed) {
+  const activeGroups = new Set(state.allTabs.filter((t) => t.active).map((t) => t.groupId));
+  for (const id of Object.keys(state.groupsById).map(Number)) {
+    if (!collapsed || !activeGroups.has(id)) await api.tabGroups.update(id, { collapsed }).catch(() => {});
+  }
+}
+$("btnGroupNow").addEventListener("click", () => arrangeNow({ group: true }, groupTitle()));
+$("btnSortNow").addEventListener("click", () => arrangeNow({ sort: true }, sortTitle()));
+$("btnUngroupNow").addEventListener("click", () => arrangeNow({ ungroupAll: true }, "Ungroup all tabs"));
+$("btnCollapseGroups").addEventListener("click", () => collapseAll(true));
+$("btnExpandGroups").addEventListener("click", () => collapseAll(false));
+$("btnDryGroup").addEventListener("click", () => runDryRun({ group: true }, groupTitle()));
+$("btnDrySort").addEventListener("click", () => runDryRun({ sort: true }, sortTitle()));
 $("btnDryStale").addEventListener("click", () => runDryRun({ closeStale: true }, "Close stale / matching tabs"));
 $("btnDrySleep").addEventListener("click", () => runDryRun({ discard: true }, "Sleep inactive background tabs"));
 $("btnDryPipeline").addEventListener("click", () => {
@@ -2136,6 +2432,9 @@ addEventListener("keydown", (e) => {
   } else if ((e.key === "r" || e.key === "R") && !typing && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
     loadTabs();
+  } else if (e.key === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !typing && state.undo) {
+    e.preventDefault();
+    undoLast();
   }
 });
 
@@ -2143,12 +2442,7 @@ addEventListener("keydown", (e) => {
 function applyHashIntent() {
   const h = new URLSearchParams(location.hash.replace(/^#/, ""));
   const view = h.get("view");
-  if (view && ["domains", "prefix", "windows", "duplicates"].includes(view)) {
-    state.view = view;
-    for (const b of document.querySelectorAll("#viewTabs button")) {
-      b.setAttribute("aria-selected", String(b.dataset.view === view));
-    }
-  }
+  if (view && ["groups", "domains", "prefix", "windows", "duplicates"].includes(view)) setView(view);
   const mode = h.get("mode");
   if (mode && ["dedupe", "organize", "cleanup", "pipeline", "snapshots"].includes(mode)) {
     selectWbMode(mode);
@@ -2160,10 +2454,7 @@ function applyHashIntent() {
   }
   const dry = h.get("dry");
   if (dry === "dedupe") runDryRun({ dedupe: true }, "Close duplicate tabs");
-  else if (dry === "group") {
-    const label = state.opts.groupBy === "domain-keyword" ? "domain + keyword" : state.opts.groupBy;
-    runDryRun({ group: true }, `Group & arrange by ${label}`);
-  }
+  else if (dry === "group") runDryRun({ group: true }, groupTitle());
   else if (dry === "pipeline") runDryRun({ dedupe: true, group: true }, "Dedupe, sort & group");
 }
 
@@ -2179,12 +2470,14 @@ function scheduleLiveRefresh() {
   if (state.executing) return;
   clearTimeout(liveTimer);
   liveTimer = setTimeout(() => {
+    if (state.drag) return scheduleLiveRefresh(); // rows must not change under the pointer
     if (!state.executing) loadTabs();
   }, 600);
 }
 api.tabs.onCreated.addListener(scheduleLiveRefresh);
 api.tabs.onRemoved.addListener(scheduleLiveRefresh);
 api.tabs.onMoved.addListener(scheduleLiveRefresh);
+for (const ev of ["onCreated", "onRemoved", "onUpdated", "onMoved"]) api.tabGroups?.[ev]?.addListener(scheduleLiveRefresh);
 api.tabs.onUpdated.addListener((_, change) => {
   if (change.url || change.pinned !== undefined || change.discarded !== undefined || change.groupId !== undefined) {
     scheduleLiveRefresh();

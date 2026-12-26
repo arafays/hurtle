@@ -764,10 +764,6 @@ globalThis.HurtleTabOps ??= (() => {
         res = (b.lastAccessed || 0) - (a.lastAccessed || 0) || cmpStr(da, db);
       } else if (sortBy === "oldest") {
         res = (a.lastAccessed || 0) - (b.lastAccessed || 0) || cmpStr(da, db);
-      } else if (sortBy === "group-domain") {
-        const ga = a.groupId != null && a.groupId >= 0 ? a.groupId : Number.MAX_SAFE_INTEGER;
-        const gb = b.groupId != null && b.groupId >= 0 ? b.groupId : Number.MAX_SAFE_INTEGER;
-        res = ga - gb || cmpStr(da, db) || cmpStr(ua, ub);
       }
       if (res !== 0) return res * dir;
       return (a.index || 0) - (b.index || 0) || (a.id || 0) - (b.id || 0);
@@ -775,281 +771,355 @@ globalThis.HurtleTabOps ??= (() => {
   }
 
   /**
-   * Plan sorting/rearranging tabs (per window, or consolidated into one window).
-   * Pinned tabs stay pinned at the front of their window.
+   * Unpinned and pinned tabs per window. With consolidateToWindowId, unpinned
+   * tabs of the other windows count for that one, except across the private
+   * boundary, which the browser doesn't let tabs cross.
+   */
+  function tabsByWindow(tabs, opts) {
+    // Where windows share their tabs (Zen), arranging one arranges them all.
+    if (opts.onlyWindowId != null) tabs = (tabs || []).filter((t) => t.windowId === opts.onlyWindowId);
+    const targetWin = opts.consolidateToWindowId ?? null;
+    const targetPrivate = targetWin != null && (tabs || []).some((t) => t.windowId === targetWin && t.incognito);
+    const byWindow = new Map();
+    for (const t of tabs || []) {
+      const joins = targetWin != null && !t.pinned && !!t.incognito === targetPrivate;
+      const wid = joins ? targetWin : t.windowId;
+      let bucket = byWindow.get(wid);
+      if (!bucket) byWindow.set(wid, (bucket = { pinned: [], unpinned: [] }));
+      (t.pinned ? bucket.pinned : bucket.unpinned).push(t);
+    }
+    for (const [wid, b] of byWindow) {
+      // Current strip order; tabs coming from other windows after the window's own.
+      b.unpinned.sort((x, y) => (x.windowId === wid ? 0 : 1) - (y.windowId === wid ? 0 : 1) || x.windowId - y.windowId || (x.index || 0) - (y.index || 0));
+    }
+    return byWindow;
+  }
+
+  /**
+   * Zen shows every tab in every window, and only Zen has a hidden tab after
+   * the pinned ones, which leaves a gap in the indexes.
+   */
+  function windowsShareTabs(tabs) {
+    const first = new Map(); // windowId -> its first unpinned tab
+    const pinned = new Map();
+    for (const t of tabs || []) {
+      if (t.pinned) pinned.set(t.windowId, (pinned.get(t.windowId) || 0) + 1);
+      else if (!first.has(t.windowId) || t.index < first.get(t.windowId).index) first.set(t.windowId, t);
+    }
+    return first.size > 1 && [...first.values()].every((t) => t.index === (pinned.get(t.windowId) || 0) + 1);
+  }
+
+  /**
+   * The tabs without Zen's copies of them in other windows. Closing a copy closes
+   * the real tab, so copies must never pass for duplicates. A copy is a sleeping
+   * blank tab until it is looked at in its window (or grouped); then nothing but
+   * the URL links it to the others. So a page counts as often as it is open in
+   * one window, with `homeWindowId`'s tabs first. The windows' order is no
+   * help: it can differ for a while. Other browsers' tabs come back as they are.
+   */
+  function realTabs(tabs, homeWindowId = null) {
+    if (!windowsShareTabs(tabs)) return tabs;
+    const live = tabs.filter((t) => !(t.discarded && t.url === "about:blank"));
+    live.sort((a, b) => (b.windowId === homeWindowId) - (a.windowId === homeWindowId) || a.windowId - b.windowId || a.index - b.index);
+    const inWindow = new Map();
+    const counted = new Map();
+    return live.filter((t) => {
+      const page = `${!!t.incognito} ${t.cookieStoreId || ""} ${t.url}`;
+      const here = `${t.windowId} ${page}`;
+      const n = (inWindow.get(here) || 0) + 1;
+      inWindow.set(here, n);
+      if (n <= (counted.get(page) || 0)) return false;
+      counted.set(page, n);
+      return true;
+    });
+  }
+
+  const isGrouped = (t) => t.groupId != null && t.groupId >= 0;
+
+  /**
+   * One window's target order, as blocks from left to right after the pinned tabs:
+   *   { tabs }                                   loose tabs
+   *   { groupId, tabs }                          an existing group (tabs may include new members)
+   *   { groupId: null, title, color, collapsed, tabs }   a group to create
+   */
+  function windowPlan(windowId, pinnedCount, blocks, before) {
+    blocks = blocks.filter((b) => b.tabs.length);
+    const orderedTabs = blocks.flatMap((b) => b.tabs);
+    // Compare places in the row, not `index`: that one can have gaps, and starts at 1 in Zen.
+    const own = before.filter((t) => t.windowId === windowId);
+    const moves = [];
+    orderedTabs.forEach((t, i) => {
+      if (own[i]?.id === t.id) return;
+      const from = t.windowId === windowId ? pinnedCount + own.indexOf(t) : t.index;
+      moves.push({ tabId: t.id, tab: t, fromWindowId: t.windowId, fromIndex: from, toWindowId: windowId, toIndex: pinnedCount + i });
+    });
+    return {
+      windowId,
+      pinnedCount,
+      startIndex: pinnedCount,
+      blocks: blocks.map(({ tabs, ...b }) => ({ ...b, tabIds: tabs.map((t) => t.id) })),
+      orderedTabIds: orderedTabs.map((t) => t.id),
+      orderedTabs,
+      changed: moves.length > 0,
+      moves,
+    };
+  }
+
+  /**
+   * Plan sorting tabs (per window, or consolidated into one window). Pinned tabs
+   * stay in front. Groups stay whole and in their order, with their tabs sorted
+   * inside; the loose tabs are sorted after them (or before: singletonPlacement).
    */
   function planSort(tabs, opts = {}) {
-    const list = (tabs || []).slice();
-    const targetWin = opts.consolidateToWindowId ?? null;
-    const byWindow = new Map();
-
-    for (const t of list) {
-      const wid = targetWin != null && !t.pinned ? targetWin : t.windowId;
-      let bucket = byWindow.get(wid);
-      if (!bucket) {
-        bucket = { pinned: [], unpinned: [] };
-        byWindow.set(wid, bucket);
-      }
-      if (t.pinned) bucket.pinned.push(t);
-      else bucket.unpinned.push(t);
-    }
-
     const windowPlans = [];
-    let movedCount = 0;
-
-    for (const [windowId, { pinned, unpinned }] of byWindow.entries()) {
-      pinned.sort((a, b) => (a.index || 0) - (b.index || 0));
-      const beforeUnpinned = unpinned.slice().sort((a, b) => (a.windowId === windowId ? 0 : 1) - (b.windowId === windowId ? 0 : 1) || (a.index || 0) - (b.index || 0));
-      const cmp = makeTabComparator(unpinned, opts);
-      const sortedUnpinned = unpinned.slice().sort(cmp);
-
-      const startIndex = pinned.length;
-      const moves = [];
-      for (let i = 0; i < sortedUnpinned.length; i++) {
-        const t = sortedUnpinned[i];
-        const toIndex = startIndex + i;
-        if (t.windowId !== windowId || t.index !== toIndex) {
-          moves.push({
-            tabId: t.id,
-            tab: t,
-            fromWindowId: t.windowId,
-            fromIndex: t.index,
-            toWindowId: windowId,
-            toIndex,
-          });
-        }
+    for (const [windowId, { pinned, unpinned }] of tabsByWindow(tabs, opts)) {
+      const groups = new Map();
+      const loose = [];
+      for (const t of unpinned) {
+        if (!isGrouped(t)) loose.push(t);
+        else if (groups.has(t.groupId)) groups.get(t.groupId).push(t);
+        else groups.set(t.groupId, [t]);
       }
-      movedCount += moves.length;
-      windowPlans.push({
-        windowId,
-        pinnedCount: pinned.length,
-        startIndex,
-        orderedTabIds: sortedUnpinned.map((t) => t.id),
-        orderedTabs: sortedUnpinned,
-        changed: moves.length > 0,
-        moves,
-        beforeIds: beforeUnpinned.map((t) => t.id),
-      });
+      loose.sort(makeTabComparator(loose, opts));
+      const blocks = [...groups].map(([groupId, list]) => ({ groupId, tabs: list.sort(makeTabComparator(list, opts)) }));
+      if (opts.singletonPlacement === "start") blocks.unshift({ tabs: loose });
+      else blocks.push({ tabs: loose });
+      windowPlans.push(windowPlan(windowId, pinned.length, blocks, unpinned));
     }
-
     return {
       windowPlans,
       summary: {
         windowsAffected: windowPlans.filter((w) => w.changed).length,
-        movedCount,
-        totalConsidered: list.filter((t) => !t.pinned).length,
+        movedCount: windowPlans.reduce((s, w) => s + w.moves.length, 0),
+        totalConsidered: (tabs || []).filter((t) => !t.pinned).length,
       },
     };
   }
 
   /**
-   * Plan native browser Tab Groups by domain, domain+keyword, exact host, or URL prefix.
-   * Also computes contiguous target ordering so grouped tabs sit neatly together.
+   * Plan native browser tab groups by domain, domain+keyword, exact host, or URL
+   * prefix, and the order that puts each group's tabs together.
+   *
+   * preserveExistingGroups keeps the groups that are there, with their names and
+   * colors: loose tabs join the one that matches (its title is the key, or most
+   * of its tabs have it) and only the rest make new groups.
+   *   groupsById      the browser's groups ({ id: { title, color } })
+   *   groupNames      saved names: { key: { title, color } }
+   *   skipGroupKeys   keys not to group this time
    */
   function planGroups(tabs, opts = {}) {
     const groupBy = opts.groupBy || "domain";
     const minGroupSize = Math.max(1, Number(opts.minGroupSize) || 2);
-    const collapseGroups = opts.collapseGroups !== false;
     const sortGroupsBy = opts.sortGroupsBy || "count";
     const sortWithinGroup = opts.sortWithinGroup || "url";
     const preserveExisting = !!opts.preserveExistingGroups;
     const excludeInternal = opts.excludeInternal !== false;
     const mergeKeywordGroups = opts.mergeKeywordGroups !== false;
-    const singletonPlacement = opts.singletonPlacement === "start" ? "start" : "end";
     const groupExcludeDomains = parseDomainList(opts.groupExcludeDomains);
-    const targetWin = opts.consolidateToWindowId ?? null;
+    const groupsById = opts.groupsById || {};
+    const groupNames = opts.groupNames || {};
+    const skip = new Set(opts.skipGroupKeys || []);
+    const titleOf = (key) => groupNames[key]?.title || key;
+    const byIndex = (a, b) => (a.index || 0) - (b.index || 0);
 
-    const byWindow = new Map();
-    for (const t of tabs || []) {
-      const wid = targetWin != null && !t.pinned ? targetWin : t.windowId;
-      let bucket = byWindow.get(wid);
-      if (!bucket) {
-        bucket = { pinned: [], unpinned: [] };
-        byWindow.set(wid, bucket);
-      }
-      if (t.pinned) bucket.pinned.push(t);
-      else bucket.unpinned.push(t);
-    }
-
-    const groups = [];
+    const allGroups = [];
+    const skippedGroups = [];
     const ungroupTabIds = [];
     const windowPlans = [];
     let singletonCount = 0;
-    let groupedTabCount = 0;
-    let preservedGroupTabCount = 0;
-    let movedCount = 0;
 
-    for (const [windowId, { pinned, unpinned }] of byWindow.entries()) {
-      pinned.sort((a, b) => (a.index || 0) - (b.index || 0));
-      const keptExisting = [];
+    for (const [windowId, { pinned, unpinned }] of tabsByWindow(tabs, opts)) {
+      const keptLoose = []; // our own page and browser pages stay where they were, in front
       const excludedTabs = [];
       const candidates = [];
+      const existing = new Map(); // groupId -> tabs
 
       for (const t of unpinned) {
-        if (opts.selfTabId != null && t.id === opts.selfTabId) {
-          keptExisting.push(t);
-          continue;
-        }
-        if (preserveExisting && t.groupId != null && t.groupId >= 0) {
-          keptExisting.push(t);
-          preservedGroupTabCount++;
-          continue;
-        }
-        if (excludeInternal && isInternalUrl(t.url || t.pendingUrl)) {
-          keptExisting.push(t);
-          if (!preserveExisting && t.groupId != null && t.groupId >= 0) ungroupTabIds.push(t.id);
-          continue;
-        }
-        if (groupExcludeDomains.length && domainMatchesList(t.url || t.pendingUrl, groupExcludeDomains)) {
-          excludedTabs.push(t);
-          if (!preserveExisting && t.groupId != null && t.groupId >= 0) ungroupTabIds.push(t.id);
-          continue;
-        }
-        candidates.push(t);
-      }
-
-      const needKwInfo = groupBy === "domain-keyword" || sortGroupsBy === "keyword";
-      const kwInfo = needKwInfo ? resolveGroupingKeys(candidates, opts) : null;
-
-      const keyBuckets = new Map();
-      const bucketSortCluster = new Map();
-      for (const t of candidates) {
         const url = t.url || t.pendingUrl;
-        let key;
-        if (groupBy === "domain-keyword") {
-          const info = kwInfo.get(t);
-          key = mergeKeywordGroups ? (info?.keywordCluster || domainKey(url, "domain")) : domainKey(url, "domain");
+        if (preserveExisting && isGrouped(t)) {
+          if (existing.has(t.groupId)) existing.get(t.groupId).push(t);
+          else existing.set(t.groupId, [t]);
+        } else if ((opts.selfTabId != null && t.id === opts.selfTabId) || (excludeInternal && isInternalUrl(url))) {
+          keptLoose.push(t);
+        } else if (groupExcludeDomains.length && domainMatchesList(url, groupExcludeDomains)) {
+          excludedTabs.push(t);
         } else {
-          key = domainKey(url, groupBy);
-        }
-        let arr = keyBuckets.get(key);
-        if (!arr) {
-          arr = [];
-          keyBuckets.set(key, arr);
-        }
-        arr.push(t);
-        if (kwInfo && !bucketSortCluster.has(key)) {
-          bucketSortCluster.set(key, kwInfo.get(t)?.sortCluster || key);
+          candidates.push(t);
         }
       }
+
+      const keyed = [...candidates, ...[...existing.values()].flat()];
+      const needKwInfo = groupBy === "domain-keyword" || sortGroupsBy === "keyword";
+      const kwInfo = needKwInfo ? resolveGroupingKeys(keyed, opts) : null;
+      const keyOf = (t) => {
+        const url = t.url || t.pendingUrl;
+        if (groupBy !== "domain-keyword") return domainKey(url, groupBy);
+        return (mergeKeywordGroups && kwInfo.get(t)?.keywordCluster) || domainKey(url, "domain");
+      };
+      const clusterOf = (list, key) => (kwInfo && kwInfo.get(list[0])?.sortCluster) || key;
 
       const winGroups = [];
-      const singletons = [...excludedTabs];
+      const byTitle = new Map();
+      const byMajority = new Map();
+      for (const [groupId, list] of existing) {
+        const counts = new Map();
+        for (const t of list) counts.set(keyOf(t), (counts.get(keyOf(t)) || 0) + 1);
+        const [topKey, n] = [...counts].sort((a, b) => b[1] - a[1])[0];
+        const info = groupsById[groupId] || {};
+        const g = {
+          windowId,
+          groupId,
+          key: topKey,
+          title: info.title || "",
+          sortCluster: clusterOf(list, topKey),
+          color: info.color || "grey",
+          tabs: list,
+          firstIndex: Math.min(...list.map((t) => unpinned.indexOf(t))),
+          joinCount: 0,
+        };
+        winGroups.push(g);
+        const title = g.title.toLowerCase();
+        if (title && !byTitle.has(title)) byTitle.set(title, g);
+        if (n * 2 > list.length && !byMajority.has(topKey)) byMajority.set(topKey, g);
+      }
 
-      for (const [key, items] of keyBuckets.entries()) {
-        if (items.length >= minGroupSize) {
-          if (sortWithinGroup !== "keep") {
-            const withinBy = groupBy === "domain-keyword" && sortWithinGroup === "url" ? "domain" : sortWithinGroup;
-            const cmp = makeTabComparator(items, { sortBy: withinBy, direction: "asc" });
-            items.sort(cmp);
-          } else {
-            items.sort((a, b) => (a.index || 0) - (b.index || 0));
-          }
-          winGroups.push({
-            windowId,
-            key,
-            title: key,
-            sortCluster: bucketSortCluster.get(key) || key,
-            color: colorForKey(key),
-            collapsed: collapseGroups,
-            tabs: items,
-            tabIds: items.map((t) => t.id),
-          });
-        } else {
+      const keyBuckets = new Map();
+      for (const t of candidates) {
+        const key = keyOf(t);
+        if (keyBuckets.has(key)) keyBuckets.get(key).push(t);
+        else keyBuckets.set(key, [t]);
+      }
+
+      const singletons = [...excludedTabs];
+      for (const [key, items] of keyBuckets) {
+        const title = titleOf(key);
+        const home = byTitle.get(title.toLowerCase()) || byTitle.get(key.toLowerCase()) || byMajority.get(key);
+        if (!home && items.length < minGroupSize) {
           singletons.push(...items);
-          for (const t of items) {
-            if (!preserveExisting && t.groupId != null && t.groupId >= 0) ungroupTabIds.push(t.id);
-          }
+          continue;
         }
+        if (skip.has(key)) {
+          singletons.push(...items);
+          skippedGroups.push({ windowId, key, title, color: groupNames[key]?.color || colorForKey(key), skipped: true, tabs: items, tabIds: items.map((t) => t.id) });
+          continue;
+        }
+        if (home) {
+          home.tabs = [...home.tabs, ...items];
+          home.joinCount += items.length;
+          home.joinKeys = [...(home.joinKeys || []), key];
+          continue;
+        }
+        winGroups.push({
+          windowId,
+          groupId: null,
+          key,
+          title,
+          sortCluster: clusterOf(items, key),
+          color: groupNames[key]?.color || colorForKey(key),
+          collapsed: opts.collapseGroups !== false,
+          tabs: items,
+          firstIndex: Math.min(...items.map((t) => unpinned.indexOf(t))),
+          joinCount: 0,
+        });
+      }
+
+      for (const g of winGroups) {
+        if (sortWithinGroup !== "keep") {
+          const withinBy = groupBy === "domain-keyword" && sortWithinGroup === "url" ? "domain" : sortWithinGroup;
+          g.tabs.sort(makeTabComparator(g.tabs, { sortBy: withinBy, direction: "asc" }));
+        }
+        g.tabIds = g.tabs.map((t) => t.id);
       }
 
       const keepClusterAdjacent = sortGroupsBy === "keyword" || (groupBy === "domain-keyword" && !mergeKeywordGroups);
-      if (keepClusterAdjacent && sortGroupsBy === "count") {
-        const clusterTotals = new Map();
+      const byName = (a, b) => (a.title || a.key).localeCompare(b.title || b.key);
+      const bySize = (a, b) => b.tabs.length - a.tabs.length || byName(a, b);
+      if (sortGroupsBy === "current") {
+        winGroups.sort((a, b) => a.firstIndex - b.firstIndex);
+      } else if (keepClusterAdjacent) {
+        const totals = new Map();
         for (const g of winGroups) {
           const ck = g.sortCluster.toLowerCase();
-          clusterTotals.set(ck, (clusterTotals.get(ck) || 0) + g.tabs.length);
+          totals.set(ck, (totals.get(ck) || 0) + g.tabs.length);
         }
         winGroups.sort((a, b) => {
           const ca = a.sortCluster.toLowerCase();
           const cb = b.sortCluster.toLowerCase();
-          return (
-            (clusterTotals.get(cb) || 0) - (clusterTotals.get(ca) || 0) ||
-            ca.localeCompare(cb) ||
-            b.tabs.length - a.tabs.length ||
-            a.title.localeCompare(b.title)
-          );
+          if (sortGroupsBy === "count") return totals.get(cb) - totals.get(ca) || ca.localeCompare(cb) || bySize(a, b);
+          return ca.localeCompare(cb) || byName(a, b);
         });
       } else {
-        winGroups.sort((a, b) => {
-          if (keepClusterAdjacent) {
-            const ca = a.sortCluster.toLowerCase();
-            const cb = b.sortCluster.toLowerCase();
-            if (ca !== cb) return ca.localeCompare(cb);
-            return a.title.localeCompare(b.title);
-          }
-          if (sortGroupsBy === "name") return a.title.localeCompare(b.title);
-          return b.tabs.length - a.tabs.length || a.title.localeCompare(b.title);
-        });
+        winGroups.sort(sortGroupsBy === "name" ? byName : bySize);
       }
 
       if (sortWithinGroup !== "keep") {
         const singleSortBy = groupBy === "domain-keyword" || sortGroupsBy === "keyword" ? "domain-keyword" : "domain";
         singletons.sort(makeTabComparator(singletons, { ...opts, sortBy: singleSortBy, direction: "asc" }));
       } else {
-        singletons.sort((a, b) => (a.index || 0) - (b.index || 0));
+        singletons.sort(byIndex);
       }
+      for (const t of [...keptLoose, ...singletons]) if (isGrouped(t)) ungroupTabIds.push(t.id);
 
-      // Target order for this window: preserved existing tabs, then sorted groups and singletons.
-      const orderedUnpinned =
-        singletonPlacement === "start"
-          ? [...keptExisting.sort((a, b) => (a.index || 0) - (b.index || 0)), ...singletons, ...winGroups.flatMap((g) => g.tabs)]
-          : [...keptExisting.sort((a, b) => (a.index || 0) - (b.index || 0)), ...winGroups.flatMap((g) => g.tabs), ...singletons];
-
-      const startIndex = pinned.length;
-      const moves = [];
-      for (let i = 0; i < orderedUnpinned.length; i++) {
-        const t = orderedUnpinned[i];
-        const toIndex = startIndex + i;
-        if (t.windowId !== windowId || t.index !== toIndex) {
-          moves.push({
-            tabId: t.id,
-            tab: t,
-            fromWindowId: t.windowId,
-            fromIndex: t.index,
-            toWindowId: windowId,
-            toIndex,
-          });
-        }
-      }
-      movedCount += moves.length;
+      const blocks = winGroups.map((g) =>
+        g.groupId != null ? { groupId: g.groupId, tabs: g.tabs } : { groupId: null, title: g.title, color: g.color, collapsed: g.collapsed, tabs: g.tabs },
+      );
+      const loose = { tabs: singletons };
+      windowPlans.push(windowPlan(windowId, pinned.length, [{ tabs: keptLoose }, ...(opts.singletonPlacement === "start" ? [loose, ...blocks] : [...blocks, loose])], unpinned));
       singletonCount += singletons.length;
-      groupedTabCount += winGroups.reduce((s, g) => s + g.tabs.length, 0);
-
-      groups.push(...winGroups);
-      windowPlans.push({
-        windowId,
-        pinnedCount: pinned.length,
-        startIndex,
-        orderedTabIds: orderedUnpinned.map((t) => t.id),
-        orderedTabs: orderedUnpinned,
-        changed: moves.length > 0,
-        moves,
-      });
+      allGroups.push(...winGroups);
     }
 
+    // For the preview: the groups that change. Existing ones only when tabs join.
+    const groups = allGroups.filter((g) => g.groupId == null || g.joinCount > 0);
+    const created = groups.filter((g) => g.groupId == null);
     return {
       groups,
+      skippedGroups,
       ungroupTabIds,
       windowPlans,
       summary: {
-        groupCount: groups.length,
-        groupedTabCount,
+        groupCount: created.length,
+        groupedTabCount: created.reduce((s, g) => s + g.tabs.length, 0),
+        joinedCount: groups.reduce((s, g) => s + g.joinCount, 0),
+        keptGroupCount: allGroups.length - created.length,
         singletonCount,
         ungroupCount: ungroupTabIds.length,
-        preservedGroupTabCount,
-        movedCount,
+        movedCount: windowPlans.reduce((s, w) => s + w.moves.length, 0),
       },
+    };
+  }
+
+  /**
+   * "Auto-group new tabs": where a loose tab that just opened a page belongs.
+   * Returns { groupId, tabIds } to join a group, { groupId: null, title, color,
+   * tabIds } to start one with its loose siblings, or null.
+   */
+  function planAutoGroup(tab, tabs, opts = {}) {
+    if (!tab || tab.pinned || isGrouped(tab) || !/^https?:/i.test(tab.url || "")) return null;
+    const own = (tabs || []).filter((t) => t.windowId === tab.windowId);
+    const plan = planGroups(own, { ...opts, preserveExistingGroups: true, consolidateToWindowId: null, skipGroupKeys: [] });
+    const g = plan.groups.find((x) => x.tabIds.includes(tab.id));
+    if (!g) return null;
+    if (g.groupId != null) return { groupId: g.groupId, tabIds: [tab.id] };
+    return { groupId: null, title: g.title, color: g.color, tabIds: g.tabs.slice().sort((a, b) => a.index - b.index).map((t) => t.id) };
+  }
+
+  /** The Tab Manager's stored grouping options as planner options (Tab Manager page and background). */
+  function groupingOptions(o = {}) {
+    return {
+      groupBy: o.groupBy || "domain",
+      minGroupSize: Math.max(1, Number(o.minGroupSize) || 2),
+      sortGroupsBy: o.sortGroupsBy,
+      sortWithinGroup: o.sortWithin,
+      collapseGroups: o.collapseGroups !== false,
+      preserveExistingGroups: o.keepGroups !== false,
+      groupKeywords: o.groupKeywords || "",
+      keywordScope: o.keywordScope,
+      singletonPlacement: o.singletonPlacement,
+      autoClusterSimilar: o.autoClusterSimilar !== false,
+      mergeKeywordGroups: o.mergeKeywordGroups !== false,
+      groupExcludeDomains: o.groupExcludeDomains || "",
+      groupNames: o.groupNames || {},
     };
   }
 
@@ -1251,8 +1321,9 @@ globalThis.HurtleTabOps ??= (() => {
       summary: {
         closeCount: toClose.length,
         movedCount,
-        groupCount: groups.length,
+        groupCount: groupResult?.summary.groupCount || 0,
         groupedTabCount: groupResult?.summary.groupedTabCount || 0,
+        joinedCount: groupResult?.summary.joinedCount || 0,
         ungroupCount: ungroupTabIds.length,
         discardCount: toDiscard.length,
         protectedCount: (dedupeResult?.summary.protectedCount || 0) + (staleResult?.summary.protectedCount || 0),
@@ -1284,6 +1355,7 @@ globalThis.HurtleTabOps ??= (() => {
           toClose.length > 0 ||
           plan.summary.movedCount > 0 ||
           plan.summary.groupCount > 0 ||
+          plan.summary.joinedCount > 0 ||
           plan.summary.ungroupCount > 0 ||
           plan.summary.discardCount > 0,
       },
@@ -1489,6 +1561,10 @@ globalThis.HurtleTabOps ??= (() => {
     planAutoCloseDuplicates,
     planSort,
     planGroups,
+    planAutoGroup,
+    realTabs,
+    windowsShareTabs,
+    groupingOptions,
     planUngroupAll,
     planCloseStale,
     planDiscard,

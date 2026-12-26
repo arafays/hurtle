@@ -10,6 +10,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { arrangeChecks } from "./arrange-checks.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const xpi = join(root, "extension/dist", readdirSync(join(root, "extension/dist")).find((f) => f.endsWith("-unsigned.xpi")));
@@ -27,7 +28,7 @@ const prefs = {
   "browser.aboutwelcome.enabled": false,
   "zen.welcome-screen.seen": true,
   "privacy.userContext.enabled": true,
-  "network.dns.localDomains": "a.localhost,b.localhost",
+  "network.dns.localDomains": "a.localhost,b.localhost,c.localhost,d.localhost",
 };
 writeFileSync(join(profile, "user.js"), Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join("\n"));
 // A fresh profile may have no containers (Zen), and the add-on can't create one.
@@ -149,6 +150,34 @@ try {
   await sleep(2500);
   const after = await web();
   check(live.every((id) => after.includes(id)) && after.length === live.length * 2, `restore keeps the ${live.length} live tabs (${after.length} open)`);
+  if (/zen/i.test(browser)) {
+    // Every Zen window shows all tabs; closing a copy closes the real one.
+    const home = await run(`for (const w of await browser.windows.getAll({})) if (w.id !== state.selfWindowId) await browser.windows.remove(w.id); return state.selfWindowId;`);
+    await sleep(500);
+    const [p, q] = [await open(site("d", "/1"), { windowId: home }), await open(site("d", "/2"), { windowId: home })];
+    await run(`const t = await browser.tabs.get(${p}); await browser.tabs.group({ tabIds: [${q}], createProperties: { windowId: t.windowId } }); return null;`);
+    const w = await run(`return (await browser.windows.create({ url: ${JSON.stringify(site("c", "/9"))} })).id;`);
+    await sleep(2500);
+    for (const path of ["/1", "/2"]) {
+      // Look at it in the second window too, so both copies are live.
+      await run(`const t = (await browser.tabs.query({ windowId: ${w} })).find((t) => t.title === "Page ${path}" && (t.url === "about:blank" || t.url.includes("//d.")));
+        await browser.tabs.update(t.id, { active: true }); return null;`);
+      await sleep(1500);
+    }
+    const raw = await run(`return (await browser.tabs.query({})).filter((t) => t.url.includes("//d.")).length;`);
+    const seen = await run(`await loadTabs(); return state.allTabs.filter((t) => t.url.includes("//d.")).length;`);
+    const plan = await run(`runDryRun({ dedupe: true }, "x"); const n = state.dryPlan.toClose.filter((c) => c.tab.url.includes("//d.")).length; $("btnDrClear").click(); return n;`);
+    check(raw === 4 && seen === 2 && plan === 0, `Zen's copies in a second window are no duplicates (${raw} listed, ${seen} real, ${plan} to close)`);
+    // Grouping with both open: the strip is arranged once, whichever window has the live tab.
+    await run(`await loadTabs(); state.opts = { ...DEFAULT_OPTS, collapseGroups: false }; $("btnGroupNow").click(); return null;`);
+    await until(() => run(`return !state.executing && !document.getElementById("banner").hidden;`), 15000, "grouping");
+    await sleep(1000);
+    const d = await run(`await loadTabs(); return state.allTabs.filter((t) => t.url.includes("//d.")).map((t) => t.groupId);`);
+    check(d.length === 2 && d[0] >= 0 && d[0] === d[1], `grouping works with a second Zen window open: ${d}`);
+    await run(`await browser.windows.remove(${w}); return null;`);
+    await sleep(500);
+  }
+  await arrangeChecks({ run, site, check, until, sleep, oneStrip: /zen/i.test(browser) });
 } catch (e) {
   failures++;
   console.log(`FAIL  ${e.message}`);

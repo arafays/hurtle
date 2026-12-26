@@ -697,7 +697,10 @@ function queueDup(fn) {
   return run;
 }
 api.tabs.onUpdated.addListener((tabId, change, tab) => {
-  if (change.url && !tab?.discarded) queueDup(() => autoCloseDuplicates(tabId)).catch(() => {});
+  if (change.url && !tab?.discarded) {
+    queueDup(() => autoCloseDuplicates(tabId)).catch(() => {});
+    queueDup(() => autoGroup(tabId)).catch(() => {});
+  }
   // Not about:blank, which a new tab can finish before its real page starts.
   if (change.status === "complete" && /^https?:/i.test(tab?.url || "")) queueDup(() => forgetRestored(tabId)).catch(() => {});
 });
@@ -760,7 +763,7 @@ async function autoCloseDuplicates(tabId) {
   if (dupPause > Date.now() || dupRestored.includes(tabId)) return;
   const tab = await api.tabs.get(tabId).catch(() => null);
   if (!tab) return;
-  const all = await api.tabs.query({});
+  const all = HurtleTabOps.realTabs(await api.tabs.query({}), tab.windowId);
   const { closeIds, activateNew } = HurtleTabOps.planAutoCloseDuplicates(tab, all, {
     matchMode: o.matchMode || "clean",
     scope: o.dupScope || "all",
@@ -790,6 +793,36 @@ async function autoCloseDuplicates(tabId) {
   await api.storage.session.set({ autoClosed: [...closing, ...autoClosed].slice(0, MAX_AUTO_CLOSED) });
   if (activateNew) await api.tabs.update(tab.id, { active: true }).catch(() => {});
   await api.tabs.remove(closeIds).catch(() => {});
+}
+
+/**
+ * Tab Manager "Auto-group new tabs": a loose tab that opens a page goes to the
+ * matching group. Only when its site changes (autoGroupKeys, storage.session),
+ * so a tab the user took out of its group stays out while they browse on.
+ */
+async function autoGroup(tabId) {
+  const o = (await api.storage.local.get("tabMgrOpts")).tabMgrOpts || {};
+  if (!o.autoGroup || !api.tabs.group || !api.tabGroups) return;
+  const tab = await api.tabs.get(tabId).catch(() => null);
+  if (!tab || !/^https?:/i.test(tab.url || "")) return;
+  const { dupPause = 0, dupRestored = [], autoGroupKeys = {} } = await api.storage.session.get(["dupPause", "dupRestored", "autoGroupKeys"]);
+  const key = HurtleTabOps.domainKey(tab.url, o.groupBy === "host" || o.groupBy === "prefix" ? o.groupBy : "domain");
+  if (autoGroupKeys[tabId] === key) return;
+  const all = HurtleTabOps.realTabs(await api.tabs.query({}), tab.windowId);
+  const open = new Set(all.map((t) => String(t.id)));
+  await api.storage.session.set({ autoGroupKeys: { ...Object.fromEntries(Object.entries(autoGroupKeys).filter(([id]) => open.has(id))), [tabId]: key } });
+  if (dupPause > Date.now() || dupRestored.includes(tabId)) return;
+  if ((await api.windows.get(tab.windowId)).type !== "normal") return;
+  const groupsById = Object.fromEntries((await api.tabGroups.query({})).map((g) => [g.id, g]));
+  const plan = HurtleTabOps.planAutoGroup(tab, all, { ...HurtleTabOps.groupingOptions(o), groupsById });
+  if (!plan) return;
+  if (plan.groupId != null) {
+    await api.tabs.group({ groupId: plan.groupId, tabIds: plan.tabIds });
+    if (tab.active) await api.tabGroups.update(plan.groupId, { collapsed: false });
+  } else {
+    const id = await api.tabs.group({ tabIds: plan.tabIds, createProperties: { windowId: tab.windowId } });
+    await api.tabGroups.update(id, { title: plan.title, color: plan.color });
+  }
 }
 
 // ---------- context menu ----------

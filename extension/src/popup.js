@@ -512,7 +512,7 @@ async function loadTabsOverview() {
     ]);
     const opts = saved?.tabMgrOpts || {};
     if (autoCloseEl) autoCloseEl.checked = !!opts.autoCloseDups;
-    const s = HurtleTabOps.summarizeTabs(tabs, {
+    const s = HurtleTabOps.summarizeTabs(HurtleTabOps.realTabs(tabs), {
       matchMode: opts.matchMode || "clean",
       scope: opts.dupScope || "all",
       keepPolicy: opts.keepPolicy || "recent",

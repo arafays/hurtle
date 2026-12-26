@@ -54,6 +54,7 @@
           </select>
           <div class="segmented" role="tablist" aria-label="Explorer view" id="viewTabs">
             <button type="button" role="tab" data-view="domains" aria-selected="true">Domains</button>
+            <button type="button" role="tab" data-view="groups" aria-selected="false">Groups</button>
             <button type="button" role="tab" data-view="prefix" aria-selected="false">URL Prefix</button>
             <button type="button" role="tab" data-view="windows" aria-selected="false">Windows</button>
             <button type="button" role="tab" data-view="duplicates" aria-selected="false">Duplicates</button>
@@ -92,7 +93,7 @@
           </div>
           <div class="sel-actions" id="selActions" hidden>
             <button type="button" id="btnBulkSleep" class="small">Sleep</button>
-            <button type="button" id="btnBulkGroup" class="small">Group</button>
+            <select id="bulkGroupTo" aria-label="Group selected tabs"></select>
             <button type="button" id="btnBulkMoveWin" class="small">New window</button>
             <button type="button" id="btnBulkCopy" class="small">Copy URLs</button>
             <button type="button" id="btnBulkClose" class="small danger">Close selected</button>
@@ -107,7 +108,7 @@
       </section>
 
       <!-- Right: Operations & Dry-Run Workbench -->
-      <aside class="workbench" aria-label="Actions and dry run">
+      <aside class="workbench" aria-label="Actions and preview">
         <nav class="wb-tabs" role="tablist" aria-label="Operation mode" id="wbTabs">
           <button type="button" role="tab" data-mode="dedupe" aria-selected="true">Duplicates</button>
           <button type="button" role="tab" data-mode="organize" aria-selected="false">Sort &amp; Group</button>
@@ -174,7 +175,7 @@
             </details>
 
             <div class="wb-cta">
-              <button type="button" class="primary" id="btnDryDedupe">Dry run duplicate cleanup</button>
+              <button type="button" class="primary" id="btnDryDedupe">Preview duplicate cleanup</button>
             </div>
           </div>
 
@@ -183,6 +184,7 @@
             <p id="groupSupportNote" class="inline-note" hidden>
               Native tab groups are unavailable in this browser; tabs will still be arranged contiguously.
             </p>
+            <div class="subhead">Group</div>
             <div class="grid2">
               <div class="field">
                 <label for="optGroupBy">Group tabs by</label>
@@ -194,88 +196,25 @@
                 </select>
               </div>
               <div class="field">
-                <label for="optMinGroupSize">Min tabs per group</label>
+                <label for="optMinGroupSize">Min tabs for a new group</label>
                 <input type="number" id="optMinGroupSize" min="1" max="50" value="2" />
               </div>
             </div>
-
-            <div class="grid2">
-              <div class="field">
-                <label for="optSortGroupsBy">Order groups by</label>
-                <select id="optSortGroupsBy">
-                  <option value="count">Most tabs first</option>
-                  <option value="name">Alphabetical (A–Z)</option>
-                  <option value="keyword">Keyword / similar together</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="optSortWithin">Sort inside groups</label>
-                <select id="optSortWithin">
-                  <option value="url">URL (A–Z)</option>
-                  <option value="domain">Domain (A–Z), then URL</option>
-                  <option value="title">Title (A–Z)</option>
-                  <option value="recent">Most recent first</option>
-                  <option value="keep">Keep existing order</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="check-grid">
-              <label class="chk"><input type="checkbox" id="optCollapseGroups" checked /> Collapse new groups</label>
-              <label class="chk"><input type="checkbox" id="optPreserveGroups" /> Keep existing groups</label>
-            </div>
-
-            <div class="field">
-              <label for="optConsolidateWin">Window handling</label>
-              <select id="optConsolidateWin">
-                <option value="">Keep each window separate</option>
-              </select>
-            </div>
-
-            <details class="adv" id="advOrganize">
-              <summary>Advanced sort &amp; group options</summary>
-              <div class="field">
-                <label for="optGroupKeywords">Domain keywords (used by Domain + keyword &amp; Keyword order)</label>
-                <input type="text" id="optGroupKeywords" placeholder="e.g. note, docs or notes: notehd, hdnote; dev: git, npm" spellcheck="false" />
-                <span class="hint-xs">Matches inside the domain. Use <code>group: kw1, kw2</code> for custom names (separate rules with <code>;</code>).</span>
-              </div>
-              <div class="grid2">
-                <div class="field">
-                  <label for="optKeywordScope">Keyword matches against</label>
-                  <select id="optKeywordScope">
-                    <option value="domain">Domain / host only</option>
-                    <option value="url">Domain + URL path</option>
-                    <option value="title-url">Domain + URL + title</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="optSingletonPlacement">Ungrouped tabs</label>
-                  <select id="optSingletonPlacement">
-                    <option value="end">Place after groups</option>
-                    <option value="start">Place before groups</option>
-                  </select>
-                </div>
-              </div>
-              <div class="check-grid">
-                <label class="chk"><input type="checkbox" id="optAutoClusterSimilar" checked /> Auto-pair similar domains</label>
-                <label class="chk"><input type="checkbox" id="optMergeKeywordGroups" checked /> Merge keyword matches</label>
-              </div>
-              <div class="field">
-                <label for="optGroupExcludeDomains">Never group these domains</label>
-                <input type="text" id="optGroupExcludeDomains" placeholder="e.g. localhost mail.google.com" spellcheck="false" />
-              </div>
-            </details>
-
-            <div class="wb-cta row-cta">
-              <button type="button" class="primary" id="btnDryGroup">Dry run group &amp; arrange</button>
-              <button type="button" id="btnDryUngroup">Dry run ungroup all</button>
+            <label class="chk"><input type="checkbox" id="optKeepGroups" checked /> Keep my existing groups</label>
+            <p class="hint-sm">Matching tabs join the groups you have. Off rebuilds every group from scratch.</p>
+            <label class="chk"><input type="checkbox" id="optAutoGroup" /> Auto-group new tabs</label>
+            <p class="hint-sm">A new tab joins its matching group as it opens. A tab you take out stays out until it goes to another site.</p>
+            <div class="wb-cta">
+              <button type="button" class="primary" id="btnGroupNow">Group tabs</button>
+              <button type="button" id="btnDryGroup" title="See, rename and skip groups first">Preview</button>
             </div>
 
             <hr class="sep" />
 
+            <div class="subhead">Sort</div>
             <div class="grid2">
               <div class="field">
-                <label for="optSortBy">Sort only (without grouping)</label>
+                <label for="optSortBy">Sort tabs by</label>
                 <select id="optSortBy">
                   <option value="domain">Domain (A–Z), then URL</option>
                   <option value="domain-keyword">Domain + keyword (similar together)</option>
@@ -284,7 +223,6 @@
                   <option value="title">Tab title</option>
                   <option value="recent">Last accessed (newest)</option>
                   <option value="oldest">Last accessed (oldest)</option>
-                  <option value="group-domain">Keep groups, then domain</option>
                 </select>
               </div>
               <div class="field">
@@ -295,9 +233,82 @@
                 </select>
               </div>
             </div>
+            <p class="hint-sm">Groups stay together: tabs are sorted inside them, then the rest.</p>
             <div class="wb-cta">
-              <button type="button" id="btnDrySort">Dry run rearrange / sort</button>
+              <button type="button" class="primary" id="btnSortNow">Sort tabs</button>
+              <button type="button" id="btnDrySort">Preview</button>
             </div>
+
+            <hr class="sep" />
+
+            <div class="row-btns">
+              <button type="button" class="small" id="btnCollapseGroups">Collapse groups</button>
+              <button type="button" class="small" id="btnExpandGroups">Expand groups</button>
+              <button type="button" class="small" id="btnUngroupNow">Ungroup all</button>
+            </div>
+            <p class="hint-sm">To arrange by hand, open the Groups view on the left and drag tabs or whole groups.</p>
+
+            <details class="adv" id="advOrganize">
+              <summary>More options</summary>
+              <div class="grid2">
+                <div class="field">
+                  <label for="optSortGroupsBy">Order groups by</label>
+                  <select id="optSortGroupsBy">
+                    <option value="count">Most tabs first</option>
+                    <option value="name">Alphabetical (A–Z)</option>
+                    <option value="current">Current order</option>
+                    <option value="keyword">Keyword / similar together</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="optSortWithin">When grouping, order tabs by</label>
+                  <select id="optSortWithin">
+                    <option value="url">URL (A–Z)</option>
+                    <option value="domain">Domain (A–Z), then URL</option>
+                    <option value="title">Title (A–Z)</option>
+                    <option value="recent">Most recent first</option>
+                    <option value="keep">Current order</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label for="optSingletonPlacement">Ungrouped tabs</label>
+                  <select id="optSingletonPlacement">
+                    <option value="end">After groups</option>
+                    <option value="start">Before groups</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="optConsolidateWin">Windows</label>
+                  <select id="optConsolidateWin">
+                    <option value="">Keep each window separate</option>
+                  </select>
+                </div>
+              </div>
+              <label class="chk"><input type="checkbox" id="optCollapseGroups" checked /> Collapse new groups</label>
+              <div class="field">
+                <label for="optGroupExcludeDomains">Never group these domains</label>
+                <input type="text" id="optGroupExcludeDomains" placeholder="e.g. localhost mail.google.com" spellcheck="false" />
+              </div>
+              <div class="field">
+                <label for="optGroupKeywords">Keywords (for Domain + keyword)</label>
+                <input type="text" id="optGroupKeywords" placeholder="e.g. note, docs or notes: notehd, hdnote; dev: git, npm" spellcheck="false" />
+                <span class="hint-xs">Matches inside the domain. Use <code>group: kw1, kw2</code> for custom names (separate rules with <code>;</code>).</span>
+              </div>
+              <div class="field">
+                <label for="optKeywordScope">Keyword matches against</label>
+                <select id="optKeywordScope">
+                  <option value="domain">Domain / host only</option>
+                  <option value="url">Domain + URL path</option>
+                  <option value="title-url">Domain + URL + title</option>
+                </select>
+              </div>
+              <div class="check-grid">
+                <label class="chk"><input type="checkbox" id="optAutoClusterSimilar" checked /> Auto-pair similar domains</label>
+                <label class="chk"><input type="checkbox" id="optMergeKeywordGroups" checked /> Merge keyword matches</label>
+              </div>
+            </details>
           </div>
 
           <!-- Mode: Cleanup & Sleep -->
@@ -320,7 +331,7 @@
             <label class="chk"><input type="checkbox" id="optStaleOnlySleeping" /> Only already-sleeping tabs</label>
             <p class="hint-sm">Always respects your protection settings (pinned, active, audible, excluded domains).</p>
             <div class="wb-cta">
-              <button type="button" class="primary" id="btnDryStale">Dry run stale cleanup</button>
+              <button type="button" class="primary" id="btnDryStale">Preview stale cleanup</button>
             </div>
 
             <hr class="sep" />
@@ -332,7 +343,7 @@
             </div>
             <p class="hint-sm">Unloaded tabs stay in your tab strip and reload when clicked.</p>
             <div class="wb-cta">
-              <button type="button" id="btnDrySleep">Dry run sleep tabs</button>
+              <button type="button" id="btnDrySleep">Preview sleeping tabs</button>
             </div>
           </div>
 
@@ -364,7 +375,7 @@
               <label class="pipe-step">
                 <input type="checkbox" id="pipeSortOnly" />
                 <div>
-                  <strong>Sort without native groups</strong>
+                  <strong>Sort only, no new groups</strong>
                   <span id="pipeSortDesc">Rearrange tabs in order</span>
                 </div>
               </label>
@@ -377,7 +388,7 @@
               </label>
             </div>
             <div class="wb-cta">
-              <button type="button" class="primary" id="btnDryPipeline">Dry run full pipeline</button>
+              <button type="button" class="primary" id="btnDryPipeline">Preview full pipeline</button>
             </div>
           </div>
 
@@ -398,10 +409,10 @@
           </div>
 
           <!-- Dry-Run Preview Area -->
-          <section class="dryrun" id="dryRunBox" hidden aria-label="Dry-run preview">
+          <section class="dryrun" id="dryRunBox" hidden aria-label="Preview">
             <div class="dr-head">
               <div class="dr-title">
-                <span class="dr-badge">Dry run</span>
+                <span class="dr-badge">Preview</span>
                 <strong id="drHeadline">Preview ready</strong>
               </div>
               <button type="button" id="btnDrClear" class="icon-btn" title="Clear preview" aria-label="Clear preview">
@@ -412,8 +423,8 @@
             <div class="dr-metrics" id="drMetrics"></div>
             <div class="dr-warnings" id="drWarnings" hidden></div>
             <div class="dr-stale" id="drStale" hidden>
-              Tabs changed since this dry run was calculated.
-              <button type="button" id="btnDrRefresh" class="link-btn">Recompute dry run</button>
+              Tabs changed since this preview was made.
+              <button type="button" id="btnDrRefresh" class="link-btn">Update preview</button>
             </div>
 
             <div class="dr-tabs" id="drTabs" role="tablist"></div>
@@ -429,7 +440,7 @@
 
             <div class="dr-footer">
               <button type="button" id="btnDrApply" class="primary">Apply plan</button>
-              <button type="button" id="btnDrRecompute">Re-run dry run</button>
+              <button type="button" id="btnDrRecompute">Update preview</button>
             </div>
           </section>
         </div>
@@ -437,6 +448,7 @@
     </div>
 
     <script src="tabops.js"></script>
+    <script src="arrange.js"></script>
     <script src="tabs.js"></script>
   </body>
 </html>
