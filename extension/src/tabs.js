@@ -7,8 +7,8 @@ const $ = (id) => document.getElementById(id);
 
 const OPTS_KEY = "tabMgrOpts";
 const SNAPS_KEY = "tabSnapshots";
-const MAX_SNAPS = 8;
-const MAX_SNAPS_BYTES = 3_000_000;
+const MAX_AUTO_SNAPS = 5; // manual snapshots stay until deleted
+const MAX_SNAPS_BYTES = 6_000_000; // storage.local holds 10 MB in Chrome
 const DAY_MS = 86400 * 1000;
 
 const DEFAULT_OPTS = {
@@ -240,13 +240,44 @@ const OPT_BINDINGS = [
   ["pipeSleep", "pipeSleep", "bool"],
 ];
 
+// Only the options changed here are written, over what is stored: the popup (or
+// a second Tab Manager) may have changed others meanwhile.
 let saveOptTimer = 0;
-function persistOpts() {
+const dirtyOpts = new Set();
+function persistOpts(...keys) {
+  for (const k of keys) dirtyOpts.add(k);
   clearTimeout(saveOptTimer);
-  saveOptTimer = setTimeout(() => {
-    api.storage.local.set({ [OPTS_KEY]: state.opts }).catch(() => {});
+  saveOptTimer = setTimeout(async () => {
+    try {
+      const saved = (await api.storage.local.get(OPTS_KEY))[OPTS_KEY] || {};
+      const next = { ...saved };
+      for (const k of dirtyOpts) next[k] = state.opts[k];
+      dirtyOpts.clear();
+      await api.storage.local.set({ [OPTS_KEY]: next });
+    } catch {}
   }, 150);
 }
+
+const AFFECTS_DUPS = /^(match|dup|keep|protect)|^(ignoreParams|excludeDomains|preferLoaded|includeNewTabs)$/;
+
+api.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  const saved = changes[OPTS_KEY]?.newValue;
+  if (!saved) return;
+  let dups = false;
+  for (const [id, key, kind] of OPT_BINDINGS) {
+    if (!(key in saved) || dirtyOpts.has(key) || saved[key] === state.opts[key]) continue;
+    state.opts[key] = saved[key];
+    if (kind === "bool") $(id).checked = !!saved[key];
+    else $(id).value = String(saved[key] ?? "");
+    dups ||= AFFECTS_DUPS.test(key);
+  }
+  updatePipelineDescriptions();
+  if (dups) {
+    recomputeDerived();
+    renderExplorer();
+  }
+});
 
 function updatePipelineDescriptions() {
   const o = state.opts;
@@ -291,10 +322,10 @@ async function initOptions() {
         $("pipeGroup").checked = false;
       }
 
-      persistOpts();
+      persistOpts(key, ...(key === "pipeGroup" || key === "pipeSortOnly" ? ["pipeGroup", "pipeSortOnly"] : []));
       updatePipelineDescriptions();
       // Duplicate rules affect the explorer's Duplicate counts and view.
-      if (key.startsWith("match") || key.startsWith("dup") || key.startsWith("keep") || key.startsWith("protect") || key === "ignoreParams" || key === "excludeDomains" || key === "preferLoaded" || key === "includeNewTabs") {
+      if (AFFECTS_DUPS.test(key)) {
         recomputeDerived();
         renderExplorer();
       }
@@ -1008,7 +1039,7 @@ function runCloseIdsDryRun(tabIds, title) {
     groups: [],
     ungroupTabIds: [],
     toDiscard: [],
-    warnings: toClose.length >= 50 ? [`This plan closes ${toClose.length} tabs. A snapshot will be saved automatically before applying.`] : [],
+    warnings: Ops.closeWarnings(toClose),
     summary: {
       closeCount: toClose.length,
       movedCount: 0,
@@ -1051,7 +1082,7 @@ function computeDryRun() {
       groups: [],
       ungroupTabIds: [],
       toDiscard: [],
-      warnings: activeClose.length >= 50 ? [`This plan closes ${activeClose.length} tabs. A snapshot will be saved automatically before applying.`] : [],
+      warnings: Ops.closeWarnings(activeClose),
       summary: {
         closeCount: activeClose.length,
         movedCount: 0,
@@ -1496,13 +1527,20 @@ async function applyDryRunPlan() {
   let backupSnap = null;
 
   try {
-    // 1. Auto-save a backup snapshot before modifying anything.
+    // 1. Auto-save a backup snapshot before modifying anything. No backup, no changes.
     setProgress(5, "Saving automatic backup snapshot…");
     const closedTabObjects = plan.toClose.map((c) => c.tab).filter((t) => t && t.id !== state.selfTabId);
-    backupSnap = await saveSnapshot(
-      `Before: ${state.dryActionSpec?.title || "Tab operation"}`,
-      closedTabObjects,
-    );
+    try {
+      backupSnap = await saveSnapshot({
+        label: `Before: ${state.dryActionSpec?.title || "Tab operation"}`,
+        closedTabs: closedTabObjects,
+        kind: "auto",
+      });
+    } catch (e) {
+      $("btnDrApply").disabled = false;
+      showBanner("bad", `Nothing was changed: the backup snapshot could not be saved (${e?.message || e}). Deleting old snapshots frees space.`);
+      return;
+    }
 
     // 2. Close tabs in chunks of 50 (never closing selfTabId).
     const closeIds = plan.toClose.map((c) => c.tabId).filter((id) => id !== state.selfTabId);
@@ -1639,9 +1677,9 @@ async function applyDryRunPlan() {
     const msg = `${verb}: ${parts.length ? parts.join(", ") : "no changes"}${summary.errors ? ` (${summary.errors} skipped)` : ""}.`;
 
     const actions = [];
-    if (backupSnap && summary.closed > 0) {
+    if (backupSnap.closedCount > 0 && summary.closed > 0) {
       actions.push({
-        label: `Restore ${summary.closed} closed tabs`,
+        label: `Restore ${Math.min(summary.closed, backupSnap.closedCount)} closed tabs`,
         primary: true,
         onClick: () => restoreClosedFromSnapshot(backupSnap.id),
       });
@@ -1670,45 +1708,97 @@ async function loadSnapshots() {
   renderSnapshots();
 }
 
-async function saveSnapshot(label = "Manual snapshot", closedTabs = []) {
-  const snap = Ops.createSnapshot(state.allTabs, {
-    label,
-    groupsById: state.groupsById,
-    closedTabs,
-  });
-  const next = [snap, ...state.snapshots].slice(0, MAX_SNAPS);
-  // Keep under storage quota even on 2,000+ tab sessions.
-  while (next.length > 1 && JSON.stringify(next).length > MAX_SNAPS_BYTES) {
-    next.pop();
-  }
+/** Change the stored snapshot list. Throws, changing nothing, when it can't be written. */
+async function updateSnapshots(change) {
+  // From storage, not state: another Tab Manager page may have saved one.
+  const got = (await api.storage.local.get(SNAPS_KEY))[SNAPS_KEY];
+  const next = Ops.retainSnapshots(change(Array.isArray(got) ? got : []), { maxAuto: MAX_AUTO_SNAPS, maxBytes: MAX_SNAPS_BYTES });
+  await api.storage.local.set({ [SNAPS_KEY]: next });
   state.snapshots = next;
-  await api.storage.local.set({ [SNAPS_KEY]: next }).catch(() => {});
   renderSnapshots();
+}
+
+/** Save the open tabs. Throws if the snapshot didn't reach storage. */
+async function saveSnapshot({ label = "Manual snapshot", closedTabs = [], kind = "manual" } = {}) {
+  const snap = Ops.createSnapshot(state.allTabs, { label, groupsById: state.groupsById, closedTabs, kind });
+  await updateSnapshots((list) => [snap, ...list]);
   return snap;
+}
+
+async function saveManualSnapshot() {
+  try {
+    const snap = await saveSnapshot();
+    showBanner("ok", `Saved snapshot of ${snap.tabCount.toLocaleString()} tabs.`);
+  } catch (e) {
+    showBanner("bad", `Snapshot not saved: ${e?.message || e}. Deleting old snapshots frees space.`);
+  }
+}
+
+/**
+ * Run a restore without "Auto-close older duplicates" taking the restored tabs
+ * for new copies and closing the open ones. `run` gets a function to report
+ * each tab it creates.
+ */
+async function withAutoClosePaused(run) {
+  const step = async (name, ids = []) => {
+    const r = await api.runtime.sendMessage({ type: "restore-tabs", step: name, ids });
+    if (!r?.ok) throw new Error(r?.error || "no answer from the extension");
+  };
+  try {
+    await step("begin");
+  } catch (e) {
+    return showBanner("bad", `Nothing was restored: ${e?.message || e}`);
+  }
+  let ids = [];
+  try {
+    await run(async (tab) => {
+      if (tab?.id != null) ids.push(tab.id);
+      if (ids.length < 25) return;
+      const batch = ids;
+      ids = [];
+      await step("track", batch);
+    });
+  } catch (e) {
+    showBanner("bad", `Restore stopped: ${e?.message || e}`);
+  } finally {
+    await step("end", ids).catch(() => {});
+  }
 }
 
 async function restoreClosedFromSnapshot(snapId) {
   const snap = state.snapshots.find((s) => s.id === snapId);
   if (!snap || !snap.closedTabs?.length) return showBanner("warn", "No closed tabs recorded in this snapshot.");
-  let reopened = 0;
-  for (const t of snap.closedTabs) {
-    if (!t.url || Ops.isInternalUrl(t.url)) continue;
-    await api.tabs.create({ url: t.url, active: false, pinned: !!t.pinned }).then(() => reopened++, () => {});
-  }
-  showBanner("ok", `Restored ${reopened} closed tab${reopened === 1 ? "" : "s"}.`);
+  await withAutoClosePaused(async (created) => {
+    let reopened = 0;
+    for (const t of snap.closedTabs) {
+      if (!t.url || Ops.isInternalUrl(t.url)) continue;
+      const tab = await api.tabs.create({ url: t.url, active: false, pinned: !!t.pinned }).catch(() => null);
+      if (!tab) continue;
+      reopened++;
+      await created(tab);
+    }
+    showBanner("ok", `Restored ${reopened} closed tab${reopened === 1 ? "" : "s"}.`);
+  });
   await loadTabs();
 }
 
 async function restoreFullSnapshot(snap) {
   const urls = (snap.tabs || []).filter((t) => t.url && !Ops.isInternalUrl(t.url));
   if (!urls.length) return showBanner("warn", "Snapshot has no restorable web tabs.");
-  const win = await api.windows.create({ url: urls[0].url, focused: false });
-  let count = 1;
-  for (let i = 1; i < urls.length; i++) {
-    await api.tabs.create({ windowId: win.id, url: urls[i].url, active: false, pinned: !!urls[i].pinned }).then(() => count++, () => {});
-    if (i % 25 === 0) await tick();
-  }
-  showBanner("ok", `Opened ${count} tabs from "${snap.label}" in a new window.`);
+  await withAutoClosePaused(async (created) => {
+    const win = await api.windows.create({ url: urls[0].url, focused: false });
+    await created(win.tabs?.[0]);
+    let count = 1;
+    for (let i = 1; i < urls.length; i++) {
+      const tab = await api.tabs.create({ windowId: win.id, url: urls[i].url, active: false, pinned: !!urls[i].pinned }).catch(() => null);
+      if (tab) {
+        count++;
+        await created(tab);
+      }
+      if (i % 25 === 0) await tick();
+    }
+    showBanner("ok", `Opened ${count} tabs from "${snap.label}" in a new window.`);
+  });
   await loadTabs();
 }
 
@@ -1741,7 +1831,7 @@ function renderSnapshots() {
 
     const meta = document.createElement("div");
     meta.className = "snap-meta";
-    meta.textContent = `${s.tabCount.toLocaleString()} tabs captured${s.closedCount ? ` · ${s.closedCount.toLocaleString()} closed` : ""}`;
+    meta.textContent = `${s.tabCount.toLocaleString()} tabs captured${s.closedCount ? ` · ${s.closedCount.toLocaleString()} closed` : ""}${Ops.isAutoSnapshot(s) ? " · automatic backup" : ""}`;
 
     const acts = document.createElement("div");
     acts.className = "snap-acts";
@@ -1775,9 +1865,7 @@ function renderSnapshots() {
     btnDel.className = "small danger";
     btnDel.textContent = "Delete";
     btnDel.addEventListener("click", async () => {
-      state.snapshots = state.snapshots.filter((x) => x.id !== s.id);
-      await api.storage.local.set({ [SNAPS_KEY]: state.snapshots });
-      renderSnapshots();
+      await updateSnapshots((list) => list.filter((x) => x.id !== s.id)).catch((e) => showBanner("bad", `Snapshot not deleted: ${e?.message || e}`));
     });
     acts.append(btnDel);
 
@@ -2012,14 +2100,8 @@ $("btnCancelExec").addEventListener("click", () => {
 
 // Topbar buttons & snapshots
 $("btnRefresh").addEventListener("click", () => loadTabs());
-$("btnSnapshot").addEventListener("click", async () => {
-  const snap = await saveSnapshot(`Manual snapshot (${state.allTabs.length} tabs)`);
-  showBanner("ok", `Saved snapshot of ${snap.tabCount.toLocaleString()} tabs.`);
-});
-$("btnSnapNow").addEventListener("click", async () => {
-  const snap = await saveSnapshot(`Manual snapshot (${state.allTabs.length} tabs)`);
-  showBanner("ok", `Saved snapshot of ${snap.tabCount.toLocaleString()} tabs.`);
-});
+$("btnSnapshot").addEventListener("click", saveManualSnapshot);
+$("btnSnapNow").addEventListener("click", saveManualSnapshot);
 $("btnExportMd").addEventListener("click", () => {
   const md = Ops.exportMarkdown(state.filteredTabs);
   downloadText(`hurtle-tabs-${new Date().toISOString().slice(0, 10)}.md`, md, "text/markdown;charset=utf-8");
@@ -2033,20 +2115,8 @@ $("importSnapFile").addEventListener("change", async (e) => {
   e.target.value = "";
   if (!file) return;
   try {
-    const data = JSON.parse(await file.text());
-    if (!Array.isArray(data?.tabs)) throw new Error("Missing tabs array in JSON");
-    const snap = {
-      id: `snap_imp_${Date.now()}`,
-      at: data.at || Date.now(),
-      label: data.label ? `Imported: ${data.label}` : `Imported: ${file.name}`,
-      tabCount: data.tabs.length,
-      closedCount: Array.isArray(data.closedTabs) ? data.closedTabs.length : 0,
-      closedTabs: Array.isArray(data.closedTabs) ? data.closedTabs : [],
-      tabs: data.tabs,
-    };
-    state.snapshots = [snap, ...state.snapshots].slice(0, MAX_SNAPS);
-    await api.storage.local.set({ [SNAPS_KEY]: state.snapshots });
-    renderSnapshots();
+    const snap = Ops.normalizeSnapshot(JSON.parse(await file.text()), file.name);
+    await updateSnapshots((list) => [snap, ...list]);
     showBanner("ok", `Imported "${snap.label}" (${snap.tabCount} tabs). Click "Open session" to restore.`);
   } catch (err) {
     showBanner("bad", `Could not import snapshot: ${err?.message || err}`);

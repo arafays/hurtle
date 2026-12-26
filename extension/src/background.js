@@ -343,6 +343,9 @@ async function openDialog(pending) {
     // The layout scrolls and keeps its buttons in view at any size; these are
     // just comfortable: quality picker (video pages), preview row (video files).
     height: pending.torrent ? 620 : pending.media ? 600 : /^(video|audio)\//.test(pending.mime || "") ? 540 : 470,
+  }).catch(async (e) => {
+    await api.storage.session.remove(key);
+    throw e;
   });
   const cur = (await api.storage.session.get(key))[key];
   if (cur) await api.storage.session.set({ [key]: { ...cur, windowId: win.id } });
@@ -389,6 +392,14 @@ async function resolvePending(key, action, choice = {}) {
     await setStatus(false, String(e?.message || e));
     return { ok: false, error: String(e?.message || e) };
   }
+}
+
+/** Hurtle couldn't take a caught download: say so and let the browser finish it. */
+async function handBack(id, url, e) {
+  await setStatus(false, String(e?.message || e));
+  flashBadge("!", "#dc2626");
+  const resumed = await api.downloads.resume(id).then(() => true, () => false);
+  if (!resumed) await restartInBrowser(url, id);
 }
 
 async function dropBrowserDownload(id) {
@@ -484,9 +495,7 @@ api.downloads.onCreated.addListener(async (item) => {
     try {
       await catchTorrent(pending);
     } catch (e) {
-      await setStatus(false, String(e?.message || e));
-      flashBadge("!", "#dc2626");
-      await api.downloads.resume(item.id).catch(() => {});
+      await handBack(item.id, url, e);
     }
     return;
   }
@@ -499,20 +508,17 @@ api.downloads.onCreated.addListener(async (item) => {
     browserDownloadId: item.id,
     cookieStoreId: item.cookieStoreId,
   };
-  if (s.showDialog) {
-    await openDialog(pending);
-    return;
-  }
   try {
+    if (s.showDialog) {
+      await openDialog(pending);
+      return;
+    }
     const reply = await sendToHurtle(pending);
     await dropBrowserDownload(item.id);
     await setStatus(true, `${reply.resumed ? "Resumed" : "Sent"} ${pending.filename || url}`);
     flashBadge("✓", "#16a34a");
   } catch (e) {
-    await setStatus(false, String(e?.message || e));
-    flashBadge("!", "#dc2626");
-    const resumed = await api.downloads.resume(item.id).then(() => true, () => false);
-    if (!resumed) await restartInBrowser(url, item.id);
+    await handBack(item.id, url, e);
   }
 });
 
@@ -676,14 +682,82 @@ api.tabs.onUpdated.addListener((tabId, change) => {
 api.tabs.onRemoved.addListener((tabId) => api.storage.session.remove(`media:${tabId}`));
 
 // Tab Manager "Auto-close older duplicates": the tab that just loaded a URL stays, older copies close.
+// Everything here runs in one queue, in event order. State in storage.session:
+//   dupPause     no auto-closing before this time (a restore is opening tabs)
+//   dupRestored  ids of restored tabs still loading; they never close other tabs
+//   autoClosed   what was closed, newest first, for "Reopen" in the popup. Private
+//                tabs too: storage.session is memory only. They are listed only in
+//                private windows and forgotten with the last one.
+const MAX_AUTO_CLOSED = 50;
+const DUP_PAUSE_MS = 60_000; // in case the page doing the restore goes away
 let dupQueue = Promise.resolve();
+function queueDup(fn) {
+  const run = dupQueue.then(fn);
+  dupQueue = run.catch((e) => dlog("auto-close dup failed", { error: String(e) }, "debug"));
+  return run;
+}
 api.tabs.onUpdated.addListener((tabId, change, tab) => {
-  if (!change.url || tab?.discarded) return;
-  dupQueue = dupQueue.then(() => autoCloseDuplicates(tabId)).catch((e) => dlog("auto-close dup failed", { error: String(e) }, "debug"));
+  if (change.url && !tab?.discarded) queueDup(() => autoCloseDuplicates(tabId)).catch(() => {});
+  // Not about:blank, which a new tab can finish before its real page starts.
+  if (change.status === "complete" && /^https?:/i.test(tab?.url || "")) queueDup(() => forgetRestored(tabId)).catch(() => {});
 });
+
+async function trackRestored(ids) {
+  const { dupRestored = [] } = await api.storage.session.get("dupRestored");
+  await api.storage.session.set({ dupRestored: [...new Set([...dupRestored, ...ids])] });
+}
+
+async function forgetRestored(tabId) {
+  const { dupRestored = [] } = await api.storage.session.get("dupRestored");
+  if (dupRestored.includes(tabId)) await api.storage.session.set({ dupRestored: dupRestored.filter((id) => id !== tabId) });
+}
+
+/** The Tab Manager is restoring tabs: "begin", then "track" with their ids, then "end". */
+function restoreStep(step, ids) {
+  return queueDup(async () => {
+    if (Array.isArray(ids) && ids.length) await trackRestored(ids);
+    await api.storage.session.set({ dupPause: step === "end" ? 0 : Date.now() + DUP_PAUSE_MS });
+    return { ok: true };
+  });
+}
+
+/** Reopen a tab from the auto-closed list where it was. In the queue, so its own load can't close anything. */
+function reopenAutoClosed(id) {
+  return queueDup(async () => {
+    const { autoClosed = [] } = await api.storage.session.get("autoClosed");
+    const e = autoClosed.find((x) => x.id === id);
+    if (!e) return { ok: false, error: "This tab is no longer in the list." };
+    const base = { url: e.url, active: true };
+    if (e.cookieStoreId) base.cookieStoreId = e.cookieStoreId;
+    const tab = await api.tabs
+      .create({ ...base, windowId: e.windowId, index: e.index, pinned: e.pinned })
+      .catch(async () => {
+        // Its window is gone: another of the same kind, so a private page never opens in a normal one.
+        const win = (await api.windows.getAll({ windowTypes: ["normal"] })).find((w) => w.incognito === e.incognito);
+        if (win) return api.tabs.create({ ...base, windowId: win.id });
+        return (await api.windows.create({ url: e.url, incognito: e.incognito })).tabs[0];
+      });
+    await trackRestored([tab.id]);
+    if (e.groupId >= 0) await api.tabs.group?.({ groupId: e.groupId, tabIds: [tab.id] }).catch(() => {});
+    await api.storage.session.set({ autoClosed: autoClosed.filter((x) => x.id !== id) });
+    return { ok: true };
+  });
+}
+
+api.windows.onRemoved.addListener(() => {
+  queueDup(async () => {
+    const { autoClosed = [] } = await api.storage.session.get("autoClosed");
+    if (!autoClosed.some((e) => e.incognito)) return;
+    if ((await api.windows.getAll({})).some((w) => w.incognito)) return;
+    await api.storage.session.set({ autoClosed: autoClosed.filter((e) => !e.incognito) });
+  }).catch(() => {});
+});
+
 async function autoCloseDuplicates(tabId) {
   const o = (await api.storage.local.get("tabMgrOpts")).tabMgrOpts || {};
   if (!o.autoCloseDups || !globalThis.HurtleTabOps) return;
+  const { dupPause = 0, dupRestored = [], autoClosed = [] } = await api.storage.session.get(["dupPause", "dupRestored", "autoClosed"]);
+  if (dupPause > Date.now() || dupRestored.includes(tabId)) return;
   const tab = await api.tabs.get(tabId).catch(() => null);
   if (!tab) return;
   const all = await api.tabs.query({});
@@ -697,6 +771,23 @@ async function autoCloseDuplicates(tabId) {
     excludeDomains: o.excludeDomains || "",
   });
   if (!closeIds.length) return;
+  // Recorded first: if that fails, nothing closes.
+  const at = Date.now();
+  const closing = all
+    .filter((t) => closeIds.includes(t.id))
+    .map((t) => ({
+      id: `${at}:${t.id}`,
+      at,
+      url: t.url || t.pendingUrl,
+      title: (t.title || "").slice(0, 160),
+      windowId: t.windowId,
+      index: t.index,
+      pinned: !!t.pinned,
+      groupId: t.groupId ?? -1,
+      cookieStoreId: t.cookieStoreId,
+      incognito: !!t.incognito,
+    }));
+  await api.storage.session.set({ autoClosed: [...closing, ...autoClosed].slice(0, MAX_AUTO_CLOSED) });
   if (activateNew) await api.tabs.update(tab.id, { active: true }).catch(() => {});
   await api.tabs.remove(closeIds).catch(() => {});
 }
@@ -877,6 +968,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "dialog-resolve":
       if (!/^pending:/.test(msg.key)) return reply(Promise.resolve({ ok: false, error: "forbidden" }));
       return reply(resolvePending(msg.key, msg.action, msg.choice));
+    case "restore-tabs":
+      return reply(restoreStep(msg.step, msg.ids));
+    case "reopen-auto-closed":
+      return reply(reopenAutoClosed(msg.id));
     case "open-tab-manager":
       return reply(openTabManager(msg.hash || ""));
   }

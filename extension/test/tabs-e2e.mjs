@@ -25,6 +25,19 @@ if (shotsDir) mkdirSync(shotsDir, { recursive: true });
 // Minimal local HTTP server answering every path with a clear title.
 const server = createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/slow.bin") {
+    res.writeHead(200, { "content-type": "application/octet-stream", "content-length": 200_000 });
+    let sent = 0;
+    const timer = setInterval(() => {
+      res.write(Buffer.alloc(10_000));
+      if ((sent += 10_000) >= 200_000) {
+        clearInterval(timer);
+        res.end();
+      }
+    }, 100);
+    res.on("close", () => clearInterval(timer));
+    return;
+  }
   const title = url.searchParams.get("title") || `Page ${url.pathname}`;
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   res.end(`<!doctype html><title>${title}</title><h1>${title}</h1>`);
@@ -310,6 +323,129 @@ try {
     autoResult.length === 1 && autoResult[0].id === autoSetup.newId && autoResult[0].id !== autoSetup.oldId,
     `auto-close older duplicate kept new tab #${autoSetup.newId} and closed old tab #${autoSetup.oldId}`,
   );
+
+  // ---------- 0.5.2: auto-close safety, backups, options ----------
+  const inSw = (body) => evaluate(swSession, `(async () => { ${body} })()`);
+  const loaded = (id) => until(() => inSw(`const t = await chrome.tabs.get(${id}); return t.status === 'complete' && t.url.startsWith('http');`), 8000, `tab ${id} loaded`);
+  const openTab = async (url) => {
+    const id = await inSw(`return (await chrome.tabs.create({ url: ${JSON.stringify(url)}, active: false })).id;`);
+    await loaded(id);
+    return id;
+  };
+  const alive = (id) => inSw(`return chrome.tabs.get(${id}).then(() => true, () => false);`);
+  const closedList = () => inSw(`return (await chrome.storage.session.get('autoClosed')).autoClosed || [];`);
+
+  // The open Tab Manager follows a change made elsewhere, and doesn't revert it.
+  check(await until(() => evaluate(mgr, `document.getElementById('optAutoCloseDups').checked`), 3000, "toggle sync"), "Tab Manager picks up auto-close switched on elsewhere");
+  await evaluate(mgr, `(() => { const s = document.getElementById('optSortDir'); s.value = 'desc'; s.dispatchEvent(new Event('change')); })()`);
+  const opts = await until(() => inSw(`const o = (await chrome.storage.local.get('tabMgrOpts')).tabMgrOpts; return o.sortDir === 'desc' ? o : null;`), 3000, "option saved");
+  check(opts.autoCloseDups === true, "changing another option keeps auto-close as stored");
+
+  // Hash routes are different pages.
+  const app = `http://app.localhost:${portHttp}/mail?title=Mail`;
+  const inbox = await openTab(`${app}#inbox`);
+  const sent = await openTab(`${app}#sent`);
+  await sleep(500);
+  check((await alive(inbox)) && (await alive(sent)), "auto-close leaves #inbox open when #sent opens");
+
+  // A real duplicate closes, is recorded, and reopens without closing the other copy.
+  const sent2 = await openTab(`${app}#sent`);
+  await until(async () => !(await alive(sent)), 5000, "duplicate closed");
+  const entry = (await closedList())[0];
+  check(entry?.url === `${app}#sent`, "auto-closed tab is recorded");
+  const { targetId: pop2Id } = await send("Target.createTarget", { url: `chrome-extension://${chromeId}/popup.html` });
+  const pop2 = await attach(pop2Id);
+  await until(() => evaluate(pop2, `document.querySelectorAll('#autoClosed button').length > 0`), 5000, "auto-closed list");
+  await evaluate(pop2, `document.getElementById('tab-tabs').click()`);
+  await shoot(pop2, "popup-auto-closed.png", { width: 400, height: 540, dark: false });
+  await evaluate(pop2, `document.querySelector('#autoClosed button').click()`);
+  await until(async () => !(await closedList()).some((e) => e.id === entry.id), 5000, "entry reopened");
+  await sleep(1000);
+  const copies = await inSw(`return (await chrome.tabs.query({})).filter(t => t.url === ${JSON.stringify(app + "#sent")}).length;`);
+  check(copies === 2 && (await alive(sent2)), `reopening keeps both copies (${copies})`);
+  await send("Target.closeTarget", { targetId: pop2Id });
+
+  // Restoring a session must not close the live originals.
+  await evaluate(mgr, `loadTabs().then(() => saveSnapshot({ label: 'mine' })).then(() => true)`);
+  const live = await inSw(`return (await chrome.tabs.query({})).filter(t => t.url.startsWith('http')).map(t => t.id);`);
+  await evaluate(mgr, `restoreFullSnapshot(state.snapshots.find(s => s.label === 'mine')).then(() => true)`);
+  await until(() => inSw(`return (await chrome.tabs.query({})).every(t => t.status === 'complete');`), 15000, "restored tabs loaded");
+  await sleep(1000);
+  const after = await inSw(`return (await chrome.tabs.query({})).filter(t => t.url.startsWith('http')).map(t => t.id);`);
+  check(live.every((id) => after.includes(id)) && after.length === live.length * 2, `restore keeps all ${live.length} live tabs (${after.length} open)`);
+  // ...and auto-close works again afterwards.
+  const again = await openTab(`${app}#inbox`);
+  await until(async () => !(await alive(inbox)), 5000, "auto-close resumed");
+  check(await alive(again), "auto-close resumes after the restore");
+
+  // No backup, no changes.
+  const openCount = () => inSw(`return (await chrome.tabs.query({})).filter(t => t.url.startsWith('http')).length;`);
+  const beforeFail = await openCount();
+  await evaluate(mgr, `loadTabs().then(() => { chrome.storage.local.set = () => Promise.reject(new Error('quota test')); runDryRun({ dedupe: true }, 'Close duplicate tabs'); return applyDryRunPlan(); }).then(() => true)`);
+  const failMsg = await evaluate(mgr, `document.getElementById('bannerText').textContent`);
+  check(failMsg.includes("Nothing was changed") && (await openCount()) === beforeFail, `failed backup stops the apply: "${failMsg}"`);
+
+  // The download dialog can't open: the browser's download goes on, nothing is left pending.
+  // Into the throwaway dir, not the user's Downloads.
+  await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: work });
+  const dl = await inSw(`
+    const real = chrome.windows.create;
+    chrome.windows.create = () => Promise.reject(new Error('no window'));
+    try {
+      const id = await chrome.downloads.download({ url: 'http://127.0.0.1:${portHttp}/slow.bin' });
+      for (let i = 0; i < 40; i++) {
+        const { status } = await chrome.storage.local.get('status');
+        const [item] = await chrome.downloads.search({ id });
+        if (status?.message.includes('no window') && item && !item.paused) {
+          const pending = Object.keys(await chrome.storage.session.get(null)).filter(k => k.startsWith('pending:'));
+          return { state: item.state, paused: item.paused, pending: pending.length };
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      return { status: (await chrome.storage.local.get('status')).status, items: await chrome.downloads.search({}) };
+    } finally {
+      chrome.windows.create = real;
+    }`);
+  check(dl.paused === false && dl.state !== "interrupted" && dl.pending === 0, `failed dialog hands the download back: ${JSON.stringify(dl)}`);
+
+  // ---------- private windows (needs "Allow in Incognito", which restarts the extension) ----------
+  const { targetId: extId } = await send("Target.createTarget", { url: "chrome://extensions/" });
+  const extPage = await attach(extId);
+  await until(() => evaluate(extPage, `!!chrome.developerPrivate?.updateExtensionConfiguration`), 5000, "extensions page");
+  // Without developer mode, Chromium leaves the restarted unpacked extension disabled.
+  await evaluate(extPage, `chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }).then(() => true)`);
+  await evaluate(extPage, `chrome.developerPrivate.updateExtensionConfiguration({ extensionId: '${chromeId}', incognitoAccess: true }).then(() => true)`);
+  await until(() => evaluate(extPage, `chrome.developerPrivate.getExtensionInfo('${chromeId}').then(i => i.state === 'ENABLED' && i.incognitoAccess.isActive)`), 8000, "extension enabled in incognito");
+  await sleep(1000);
+  // An extension page as the vantage point: it survives the worker being unloaded.
+  const { targetId: pageId } = await send("Target.createTarget", { url: `chrome-extension://${chromeId}/log.html` });
+  const page = await attach(pageId);
+  await until(() => evaluate(page, `chrome.extension.isAllowedIncognitoAccess()`), 8000, "incognito access");
+  const inPage = (body) => evaluate(page, `(async () => { ${body} })()`);
+  const purl = `http://private.localhost:${portHttp}/p?title=Private`;
+  await inPage(`await chrome.storage.local.set({ tabMgrOpts: { autoCloseDups: true } });`);
+  const normalId = await inPage(`return (await chrome.tabs.create({ url: '${purl}', active: false })).id;`);
+  const priv = await inPage(`const w = await chrome.windows.create({ incognito: true, url: '${purl}' }); return { win: w.id, tab: w.tabs[0].id };`);
+  const privTabs = () => inPage(`return (await chrome.tabs.query({})).filter(t => t.incognito && t.url === '${purl}').map(t => t.id);`);
+  await until(async () => (await privTabs()).length === 1, 8000, "private tab");
+  const privNew = await inPage(`return (await chrome.tabs.create({ windowId: ${priv.win}, url: '${purl}' })).id;`);
+  await until(async () => { const t = await privTabs(); return t.length === 1 && t[0] === privNew; }, 8000, "private duplicate closed");
+  check(await inPage(`return chrome.tabs.get(${normalId}).then(() => true, () => false);`), "auto-close works in a private window and leaves the normal window's copy");
+  const pe = await inPage(`return (await chrome.storage.session.get('autoClosed')).autoClosed.find(e => e.incognito);`);
+  const onDisk = await inPage(`return JSON.stringify(await chrome.storage.local.get(null)).includes('private.localhost');`);
+  check(pe?.url === purl && !onDisk, "private closure is recorded in memory only");
+  const { targetId: pop3Id } = await send("Target.createTarget", { url: `chrome-extension://${chromeId}/popup.html` });
+  const pop3 = await attach(pop3Id);
+  await sleep(1000);
+  check(!(await evaluate(pop3, `document.getElementById('autoClosed').textContent.includes('Private')`)), "a normal window's popup doesn't list it");
+  await inPage(`await chrome.runtime.sendMessage({ type: 'reopen-auto-closed', id: '${pe.id}' });`);
+  await sleep(1000);
+  check((await privTabs()).length === 2, "it reopens in the private window");
+  await inPage(`await chrome.tabs.create({ windowId: ${priv.win}, url: '${purl}' });`);
+  await until(() => inPage(`return (await chrome.storage.session.get('autoClosed')).autoClosed.some(e => e.incognito);`), 8000, "private entry");
+  await inPage(`await chrome.windows.remove(${priv.win});`);
+  await until(() => inPage(`return !(await chrome.storage.session.get('autoClosed')).autoClosed.some(e => e.incognito);`), 5000, "private entries forgotten");
+  check(true, "private entries are forgotten with the last private window");
 } finally {
   ws.close();
   chrome.kill("SIGTERM");

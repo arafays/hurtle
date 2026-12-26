@@ -121,7 +121,7 @@
           <div class="wb-panel" data-panel="dedupe">
             <div class="field">
               <label class="chk"><input type="checkbox" id="optAutoCloseDups" /> Auto-close older duplicates</label>
-              <p class="hint-sm">When a tab opens a page that's already open, the older tab closes and the new one stays. Uses the rules below.</p>
+              <p class="hint-sm">When a tab opens a page that's already open, the older tab closes and the new one stays. Uses the matching rule and protections below, but tabs that differ after the # stay open. Closed tabs are listed in the popup's Tabs panel, ready to reopen.</p>
             </div>
             <div class="field">
               <label for="optMatchMode">URL matching rule</label>
@@ -384,7 +384,7 @@
           <!-- Mode: Snapshots / Undo -->
           <div class="wb-panel" data-panel="snapshots" hidden>
             <div class="snap-head">
-              <p class="hint-sm">A backup snapshot is saved automatically before every apply. Restore closed tabs or a full session anytime.</p>
+              <p class="hint-sm">A backup is saved before every apply; the last 5 are kept. Snapshots you save stay until you delete them. Private tabs are never saved.</p>
               <div class="snap-bar">
                 <button type="button" id="btnSnapNow" class="small">Save snapshot now</button>
                 <label class="file-btn small">

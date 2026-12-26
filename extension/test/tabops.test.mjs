@@ -379,3 +379,57 @@ test("planAutoCloseDuplicates closes older duplicates and keeps new tab", () => 
   assert.deepEqual(r4.closeIds, [20]);
   assert.equal(r4.activateNew, true);
 });
+
+test("planAutoCloseDuplicates leaves other #fragments and the visible tab of another window alone", () => {
+  const plan = (newTab, ...others) => Ops.planAutoCloseDuplicates(newTab, [...others, newTab], { matchMode: "clean" }).closeIds;
+  const sent = mkTab(2, "https://mail.google.com/mail/u/0/#sent", { active: true });
+  assert.deepEqual(plan(sent, mkTab(1, "https://mail.google.com/mail/u/0/#inbox")), []);
+  assert.deepEqual(plan(sent, mkTab(1, "https://mail.google.com/mail/u/0/#sent")), [1]);
+  const here = mkTab(4, "https://x.com/", { windowId: 2, active: true });
+  assert.deepEqual(plan(here, mkTab(3, "https://x.com/", { active: true })), []);
+  assert.deepEqual(plan(here, mkTab(3, "https://x.com/")), [3]);
+});
+
+test("findDuplicates keeps containers and private windows apart", () => {
+  const url = "https://a.com/x";
+  const tabs = [
+    mkTab(1, url, { cookieStoreId: "firefox-default" }),
+    mkTab(2, url, { cookieStoreId: "firefox-container-1" }),
+    mkTab(3, url, { cookieStoreId: "firefox-container-1" }),
+    mkTab(4, url, { cookieStoreId: "firefox-default", incognito: true }),
+  ];
+  assert.deepEqual(Ops.findDuplicates(tabs).toClose.map((c) => c.tabId), [3]);
+});
+
+test("snapshots never contain private tabs, and closing them warns", () => {
+  const tabs = [mkTab(1, "https://a.com/"), mkTab(2, "https://secret.example/", { incognito: true })];
+  const snap = Ops.createSnapshot(tabs, { closedTabs: tabs, kind: "auto" });
+  assert.ok(!JSON.stringify(snap).includes("secret.example"));
+  assert.deepEqual([snap.tabCount, snap.closedCount], [1, 1]);
+  assert.match(Ops.closeWarnings([{ tab: tabs[1] }])[0], /1 private tab is not saved/);
+  assert.deepEqual(Ops.closeWarnings([{ tab: tabs[0] }]), []);
+});
+
+test("retainSnapshots drops only old automatic backups", () => {
+  const snap = (id, kind, extra = {}) => ({ id, kind, label: id, tabs: [], ...extra });
+  const autos = Array.from({ length: 8 }, (_, i) => snap(`a${i}`, "auto"));
+  const ids = (list) => list.map((s) => s.id);
+  const manual = snap("mine", "manual");
+  assert.deepEqual(ids(Ops.retainSnapshots([...autos, manual], { maxAuto: 5 })), ["a0", "a1", "a2", "a3", "a4", "mine"]);
+  // Over the size budget: old backups go first, the newest one and manual ones stay.
+  assert.deepEqual(ids(Ops.retainSnapshots([...autos, manual], { maxAuto: 5, maxBytes: 10 })), ["a0", "mine"]);
+  // Saved by 0.5.1, which had no kind.
+  assert.equal(Ops.isAutoSnapshot({ label: "Before: Close duplicate tabs" }), true);
+  assert.equal(Ops.isAutoSnapshot({ label: "Manual snapshot (12 tabs)" }), false);
+});
+
+test("normalizeSnapshot validates imported files", () => {
+  assert.throws(() => Ops.normalizeSnapshot([]), /Missing tabs array/);
+  assert.throws(() => Ops.normalizeSnapshot({ tabs: [null, {}, { url: 5 }] }), /No tabs with a URL/);
+  const s = Ops.normalizeSnapshot({ kind: "auto", label: "Before: x", at: "x", tabs: [{ url: "https://a.com/", junk: 1, group: { title: "g", color: "nope" } }, null] }, "f.json");
+  assert.equal(s.kind, "manual");
+  assert.equal(s.tabCount, 1);
+  assert.ok(Number.isFinite(s.at));
+  assert.ok(!("junk" in s.tabs[0]));
+  assert.equal(s.tabs[0].group.color, "grey");
+});

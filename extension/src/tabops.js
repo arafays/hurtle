@@ -585,6 +585,11 @@ globalThis.HurtleTabOps ??= (() => {
     return (a.id || 0) - (b.id || 0);
   }
 
+  /** The same URL in another container or in a private window is another session, not a duplicate. */
+  function tabIdentity(tab) {
+    return `${tab.incognito ? "private" : ""}|${tab.cookieStoreId || ""}`;
+  }
+
   /**
    * Detect duplicate clusters and plan which tabs to keep vs close.
    */
@@ -600,7 +605,7 @@ globalThis.HurtleTabOps ??= (() => {
       if (opts.selfTabId != null && tab.id === opts.selfTabId) continue;
 
       const canon = canonicalUrl(url, opts);
-      const bucketKey = scope === "per-window" ? `w${tab.windowId}:${canon.key}` : canon.key;
+      const bucketKey = `${scope === "per-window" ? `w${tab.windowId}:` : ""}${tabIdentity(tab)}:${canon.key}`;
       let list = buckets.get(bucketKey);
       if (!list) {
         list = [];
@@ -690,22 +695,28 @@ globalThis.HurtleTabOps ??= (() => {
     };
   }
 
-  /** Older tabs that duplicate `newTab` and should close so `newTab` is the only copy. */
+  /**
+   * Older tabs that duplicate `newTab` and should close so `newTab` is the only copy.
+   * Runs unattended, so it is stricter than the previewed cleanup: the #fragment
+   * must match too (web apps route with it: #inbox and #sent are different
+   * pages), and the tab on screen in another window is left alone.
+   */
   function planAutoCloseDuplicates(newTab, tabs, opts = {}) {
     const url = newTab?.url || newTab?.pendingUrl || "";
     if (!url || isNewTabUrl(url)) return { closeIds: [], activateNew: false };
     const o = { ...opts, matchMode: opts.matchMode === "domain" ? "clean" : (opts.matchMode || "clean"), protectActive: false };
     const key = canonicalUrl(url, o).key;
+    const hash = parseUrl(url)?.hash || "";
     const closeIds = [];
     let activateNew = false;
     for (const t of tabs || []) {
       if (t.id === newTab.id) continue;
       const u = t.url || t.pendingUrl || "";
       if (!u || isNewTabUrl(u)) continue;
-      if (!!t.incognito !== !!newTab.incognito) continue;
-      if ((t.cookieStoreId || "") !== (newTab.cookieStoreId || "")) continue;
+      if (tabIdentity(t) !== tabIdentity(newTab)) continue;
+      if (t.active && t.windowId !== newTab.windowId) continue;
       if (o.scope === "per-window" && t.windowId !== newTab.windowId) continue;
-      if (canonicalUrl(u, o).key !== key) continue;
+      if (canonicalUrl(u, o).key !== key || (parseUrl(u)?.hash || "") !== hash) continue;
       if (protectionReason(t, o)) continue;
       closeIds.push(t.id);
       if (t.active && t.windowId === newTab.windowId && !newTab.active) activateNew = true;
@@ -1211,9 +1222,7 @@ globalThis.HurtleTabOps ??= (() => {
     const ungroupTabIds = ungroupResult?.ungroupTabIds || groupResult?.ungroupTabIds || [];
     const toDiscard = discardResult?.toDiscard || [];
 
-    if (toClose.length >= 50) {
-      warnings.push(`This plan closes ${toClose.length} tabs. A session snapshot will be saved automatically before applying.`);
-    }
+    warnings.push(...closeWarnings(toClose));
     if (opts.matchMode === "domain" && actions.dedupe) {
       warnings.push(`Domain-only matching keeps at most 1 tab per domain — review the Closures list carefully.`);
     }
@@ -1281,8 +1290,27 @@ globalThis.HurtleTabOps ??= (() => {
     };
   }
 
-  /** Build a compact, restorable session snapshot of tabs (and optional closed list). */
-  function createSnapshot(tabs, { label = "Manual snapshot", groupsById = {}, closedTabs = [] } = {}) {
+  /** Warnings for a plan that closes these entries ({ tab }). */
+  function closeWarnings(toClose) {
+    const out = [];
+    if (toClose.length >= 50) {
+      out.push(`This plan closes ${toClose.length} tabs. A snapshot will be saved automatically before applying.`);
+    }
+    const priv = toClose.filter((c) => c.tab?.incognito).length;
+    if (priv) {
+      out.push(`${priv} private ${priv === 1 ? "tab is" : "tabs are"} not saved in the backup, so closing ${priv === 1 ? "it" : "them"} can't be undone here.`);
+    }
+    return out;
+  }
+
+  /**
+   * Build a compact, restorable session snapshot of tabs (and optional closed list).
+   * Private tabs are always left out: snapshots are written to disk.
+   * kind: "manual" (kept until deleted) | "auto" (the backup before an apply)
+   */
+  function createSnapshot(allTabs, { label = "Manual snapshot", groupsById = {}, closedTabs: allClosed = [], kind = "manual" } = {}) {
+    const tabs = (allTabs || []).filter((t) => !t.incognito);
+    const closedTabs = (allClosed || []).filter((t) => !t.incognito);
     const pack = (t) => ({
       url: t.url || t.pendingUrl || "",
       title: (t.title || "").slice(0, 160),
@@ -1296,11 +1324,67 @@ globalThis.HurtleTabOps ??= (() => {
     return {
       id: `snap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       at: Date.now(),
+      kind,
       label,
-      tabCount: (tabs || []).length,
-      closedCount: (closedTabs || []).length,
-      closedTabs: (closedTabs || []).map(pack),
-      tabs: (tabs || []).map(pack),
+      tabCount: tabs.length,
+      closedCount: closedTabs.length,
+      closedTabs: closedTabs.map(pack),
+      tabs: tabs.map(pack),
+    };
+  }
+
+  /** Whether a snapshot is an automatic backup (0.5.1 and older only said so in the label). */
+  function isAutoSnapshot(snap) {
+    return snap?.kind ? snap.kind === "auto" : String(snap?.label || "").startsWith("Before: ");
+  }
+
+  /**
+   * Drop old automatic backups (newest first in `snaps`): at most `maxAuto`, and
+   * fewer while the list is over `maxBytes`. The newest backup and every manual
+   * snapshot always stay.
+   */
+  function retainSnapshots(snaps, { maxAuto = 5, maxBytes = Infinity } = {}) {
+    let autos = 0;
+    const kept = (snaps || []).filter((s) => !isAutoSnapshot(s) || ++autos <= maxAuto);
+    const sizes = new Map(kept.map((s) => [s, JSON.stringify(s).length]));
+    let total = [...sizes.values()].reduce((a, b) => a + b, 0);
+    const old = kept.filter(isAutoSnapshot).slice(1);
+    while (total > maxBytes && old.length) {
+      const s = old.pop();
+      kept.splice(kept.indexOf(s), 1);
+      total -= sizes.get(s);
+    }
+    return kept;
+  }
+
+  /** Check an imported snapshot file and keep only the fields we know. Throws when it has no usable tabs. */
+  function normalizeSnapshot(data, fallbackLabel = "file") {
+    if (!Array.isArray(data?.tabs)) throw new Error("Missing tabs array in JSON");
+    const clean = (list) =>
+      (Array.isArray(list) ? list : [])
+        .filter((t) => t && typeof t.url === "string" && t.url)
+        .map((t, i) => ({
+          url: t.url,
+          title: String(t.title ?? "").slice(0, 160),
+          windowId: Number(t.windowId) || 0,
+          index: Number.isFinite(t.index) ? t.index : i,
+          pinned: !!t.pinned,
+          group: t.group && typeof t.group === "object"
+            ? { title: String(t.group.title ?? ""), color: GROUP_COLORS.includes(t.group.color) ? t.group.color : "grey" }
+            : null,
+        }));
+    const tabs = clean(data.tabs);
+    if (!tabs.length) throw new Error("No tabs with a URL in this file");
+    const closedTabs = clean(data.closedTabs);
+    return {
+      id: `snap_imp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      at: Number.isFinite(data.at) ? data.at : Date.now(),
+      kind: "manual",
+      label: `Imported: ${String(data.label || fallbackLabel).slice(0, 200)}`,
+      tabCount: tabs.length,
+      closedCount: closedTabs.length,
+      closedTabs,
+      tabs,
     };
   }
 
@@ -1410,7 +1494,11 @@ globalThis.HurtleTabOps ??= (() => {
     planDiscard,
     planPipeline,
     applyExemptions,
+    closeWarnings,
     createSnapshot,
+    isAutoSnapshot,
+    retainSnapshots,
+    normalizeSnapshot,
     exportMarkdown,
     formatAge,
     summarizeTabs,

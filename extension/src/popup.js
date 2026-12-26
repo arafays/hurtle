@@ -470,7 +470,42 @@ async function loadTabsOverview() {
     });
   }
 
+  const renderAutoClosed = async () => {
+    const [got, win] = await Promise.all([
+      api.storage.session.get("autoClosed").catch(() => ({})),
+      api.windows.getCurrent().catch(() => null),
+    ]);
+    // Private tabs show only in a private window, and the other way round.
+    const autoClosed = (got.autoClosed || []).filter((e) => !!e.incognito === !!win?.incognito);
+    $("autoClosedBox").hidden = !autoClosed.length;
+    $("autoClosed").replaceChildren(
+      ...autoClosed.slice(0, 8).map((e) => {
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.title = e.url;
+        const name = document.createElement("span");
+        name.className = "dname";
+        name.textContent = e.title || e.url;
+        const act = document.createElement("span");
+        act.className = "dcnt";
+        act.textContent = "Reopen";
+        btn.append(name, act);
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          const r = await api.runtime.sendMessage({ type: "reopen-auto-closed", id: e.id }).catch(() => null);
+          if (r?.ok) return renderAutoClosed();
+          btn.disabled = false;
+          act.textContent = "Couldn't reopen";
+        });
+        li.append(btn);
+        return li;
+      }),
+    );
+  };
+
   const render = async () => {
+    renderAutoClosed();
     const [tabs, saved] = await Promise.all([
       api.tabs.query({}).catch(() => []),
       api.storage.local.get("tabMgrOpts").catch(() => ({})),
