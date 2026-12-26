@@ -40,7 +40,8 @@ const DEFAULT_OPTS = {
   autoClusterSimilar: true,
   mergeKeywordGroups: true,
   groupExcludeDomains: "",
-  sortBy: "domain",
+  sortBy: "similar",
+  sortUngroup: false,
   sortDir: "asc",
   staleDays: 7,
   staleQuery: "",
@@ -188,7 +189,8 @@ function getPlannerOpts() {
     onlyWindowId: state.sharedTabs ? state.selfWindowId : null,
     consolidateToWindowId: o.consolidateWin && !state.sharedTabs ? Number(o.consolidateWin) : null,
     sortBy: o.sortBy,
-    direction: o.sortDir,
+    sortUngroup: !!o.sortUngroup,
+    direction: o.sortBy === "similar" ? "asc" : o.sortDir,
     olderThanDays: Math.max(0, Number(o.staleDays) || 0),
     query: o.staleQuery,
     onlyDomains: o.staleDomains,
@@ -229,6 +231,7 @@ const OPT_BINDINGS = [
   ["optGroupExcludeDomains", "groupExcludeDomains", "str"],
   ["optSortBy", "sortBy", "str"],
   ["optSortDir", "sortDir", "str"],
+  ["optSortUngroup", "sortUngroup", "bool"],
   ["optStaleDays", "staleDays", "num"],
   ["optStaleQuery", "staleQuery", "str"],
   ["optStaleDomains", "staleDomains", "str"],
@@ -293,9 +296,14 @@ function updatePipelineDescriptions() {
   $("pipeDedupeDesc").textContent = `${modeLabel} · ${o.dupScope === "all" ? "across all windows" : "within each window"} · keep ${o.keepPolicy}`;
   $("pipeStaleDesc").textContent = Number(o.staleDays) > 0 ? `Inactive > ${o.staleDays} days` : "Using Cleanup filters";
   const groupLabel = o.groupBy === "domain-keyword" ? "domain + keyword" : o.groupBy;
-  const sortLabel = o.sortBy === "domain-keyword" ? "domain + keyword" : o.sortBy;
+  const sortLabel = sortName(o.sortBy);
+  $("optSortDir").disabled = o.sortBy === "similar";
+  $("sortHint").textContent = [
+    o.sortBy === "similar" ? "Codes like ABC-123 come first, in order, then titles that share names or phrases, on any site." : "",
+    o.sortUngroup ? "All tabs are sorted as one list; Undo brings the groups back." : "Groups stay together: tabs are sorted inside them, then the rest.",
+  ].filter(Boolean).join(" ");
   $("pipeGroupDesc").textContent = `By ${groupLabel} · min ${o.minGroupSize} tabs${o.collapseGroups ? " · collapsed" : ""}`;
-  $("pipeSortDesc").textContent = `By ${sortLabel} (${o.sortDir})`;
+  $("pipeSortDesc").textContent = `By ${sortLabel}${o.sortBy === "similar" ? "" : ` (${o.sortDir})`}${o.sortUngroup ? ", without groups" : ""}`;
   $("pipeSleepDesc").textContent = Number(o.sleepHours) > 0 ? `Inactive > ${o.sleepHours}h` : "All loaded background tabs";
 }
 
@@ -1373,6 +1381,7 @@ function pickInitialDryTab() {
   const s = state.dryPlan?.summary;
   if (!s) return;
   if (s.closeCount > 0 || state.dryPlan.dedupe?.clusters?.length || state.dryPlan.allCustomClose?.length) state.dryActiveTab = "closures";
+  else if (state.dryPlan.sort && s.movedCount > 0) state.dryActiveTab = "moves";
   else if (s.groupCount > 0 || s.joinedCount > 0 || s.ungroupCount > 0) state.dryActiveTab = "groups";
   else if (s.movedCount > 0) state.dryActiveTab = "moves";
   else if (s.discardCount > 0) state.dryActiveTab = "sleep";
@@ -1877,7 +1886,7 @@ async function applyDryRunPlan() {
         await api.tabs.ungroup(batch).then(() => (summary.ungrouped += batch.length), () => (summary.errors += batch.length));
       }
     } else if (!state.cancelExec) {
-      const windows = plan.windowPlans.filter((w) => w.changed || plan.actions.group);
+      const windows = plan.windowPlans.filter((w) => w.changed || plan.actions.group || plan.ungroupTabIds.length);
       const r = await Arrange.apply(windows, {
         onProgress: (f) => setProgress(45 + Math.round(f * 45), "Arranging tabs…"),
         cancelled: () => state.cancelExec,
@@ -1885,6 +1894,7 @@ async function applyDryRunPlan() {
       summary.grouped = r.created;
       summary.errors += r.errors;
       summary.moved = plan.summary.movedCount;
+      if (plan.sort) summary.ungrouped = plan.ungroupTabIds.length;
     }
 
     // 4. Sleep (discard) background tabs.
@@ -1904,7 +1914,7 @@ async function applyDryRunPlan() {
     if (summary.closed) parts.push(`closed ${summary.closed} tabs`);
     if (summary.grouped) parts.push(`created ${summary.grouped} group${summary.grouped === 1 ? "" : "s"}`);
     if (plan.summary.joinedCount) parts.push(`added ${plan.summary.joinedCount} tab${plan.summary.joinedCount === 1 ? "" : "s"} to existing groups`);
-    if (summary.ungrouped && plan.actions.ungroupAll) parts.push(`ungrouped ${summary.ungrouped} tabs`);
+    if (summary.ungrouped && (plan.actions.ungroupAll || plan.sort)) parts.push(`ungrouped ${summary.ungrouped} tabs`);
     if (summary.moved && !summary.grouped && !plan.summary.joinedCount) parts.push(`rearranged tabs`);
     if (summary.slept) parts.push(`put ${summary.slept} tabs to sleep`);
     const verb = state.cancelExec ? "Stopped early" : "Applied plan";
@@ -2334,11 +2344,14 @@ for (const b of document.querySelectorAll("#wbTabs button")) {
 
 // Dry-run action buttons
 $("btnDryDedupe").addEventListener("click", () => runDryRun({ dedupe: true }, "Close duplicate tabs"));
+function sortName(by) {
+  return { similar: "similar titles", "domain-keyword": "domain + keyword" }[by] || by;
+}
 function groupTitle() {
   return `Group tabs by ${state.opts.groupBy === "domain-keyword" ? "domain + keyword" : state.opts.groupBy}`;
 }
 function sortTitle() {
-  return `Sort tabs by ${state.opts.sortBy === "domain-keyword" ? "domain + keyword" : state.opts.sortBy}`;
+  return `Sort tabs by ${sortName(state.opts.sortBy)}`;
 }
 /** Arrange without the preview: nothing closes, and the banner offers Undo. */
 async function arrangeNow(actions, title) {

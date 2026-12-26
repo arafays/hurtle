@@ -724,6 +724,189 @@ globalThis.HurtleTabOps ??= (() => {
     return { closeIds, activateNew };
   }
 
+  /**
+   * Titles as people read them: without a leading sleep mark or unread count
+   * ("💤 ", "(3) ") and without the site's name at the end ("… - YouTube").
+   * The site's name is an ending that names the host, or that most of the
+   * host's tabs share.
+   */
+  function titleCleaner(tabs) {
+    const SEP = /\s+[-–—|·•:»@]\s+/;
+    const hostOf = (t) => (parseUrl(t.url || t.pendingUrl || "")?.hostname || "").toLowerCase().replace(/^www\./, "");
+    const strip = (s) => (s || "").normalize("NFKC").replace(/^(?:\p{Extended_Pictographic}|[\s●•*]|\(\d+\+?\))+/u, "").trim();
+    const squash = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const endings = new Map(); // host -> { n, ends: ending -> count }
+    for (const t of tabs || []) {
+      const h = hostOf(t);
+      const e = endings.get(h) || { n: 0, ends: new Map() };
+      endings.set(h, e);
+      e.n++;
+      const parts = strip(t.title).split(SEP);
+      if (parts.length > 1) e.ends.set(parts.at(-1), (e.ends.get(parts.at(-1)) || 0) + 1);
+    }
+    return (t) => {
+      const h = hostOf(t);
+      const e = endings.get(h);
+      const names = h.split(".").slice(0, -1).map(squash).filter((s) => s.length > 2);
+      const title = strip(t.title);
+      const parts = title.split(SEP);
+      const isSite = (p) => {
+        const s = squash(p);
+        const n = e?.ends.get(p) || 0;
+        return !s || names.some((name) => s.includes(name)) || (n >= 3 && n * 2 > e.n);
+      };
+      let keep = parts.length;
+      while (keep > 1 && isSite(parts[keep - 1])) keep--;
+      return keep === parts.length ? title : parts.slice(0, keep).join(" - ");
+    };
+  }
+
+  /**
+   * Codes like ABC-123 (catalog numbers, tickets, part numbers) in titles and
+   * addresses: Map(tab → { series, number }). A series counts once some title
+   * has it in capitals, so that "hair-32839" in an address isn't one.
+   */
+  function titleCodes(tabs, titleOf) {
+    const NOT = /^(?:page|part|vol|ep|episode|season|top|id|no|video|scene|full|cd|dvd|hd|fps|covid)$/i;
+    const inTitle = /(?<![\p{L}\p{N}])([a-z]{2,6})-(\d{3,5})(?!\p{N})/giu;
+    const inUrl = /(?:^|[/=+ ])([a-z]{2,6})-(\d{3,5})(?![a-z0-9])/gi;
+    const found = new Map();
+    const known = new Set();
+    for (const t of tabs) {
+      const title = titleOf(t);
+      const u = parseUrl(t.url || t.pendingUrl || "");
+      let path = u ? u.pathname + " " + u.search.replace(/[?&]/g, " ") : "";
+      try {
+        path = decodeURIComponent(path);
+      } catch {}
+      const all = [...title.matchAll(inTitle), ...path.matchAll(inUrl)].filter((m) => !NOT.test(m[1]) && !/^(?:480|720|1080|1440|2160)$/.test(m[2]));
+      for (const m of title.matchAll(inTitle)) if (m[1] === m[1].toUpperCase() && !NOT.test(m[1])) known.add(m[1]);
+      if (all.length) found.set(t, all.map((m) => ({ series: m[1].toUpperCase(), number: Number(m[2]) })));
+    }
+    const out = new Map();
+    for (const [t, codes] of found) {
+      const c = codes.find((x) => known.has(x.series));
+      if (c) out.set(t, c);
+    }
+    return out;
+  }
+
+  /**
+   * Order tabs so that similar ones are next to each other, whatever their site:
+   * first the ones with a code (ABC-123) by series and number, each followed by
+   * tabs with nearly the same title, then chains of tabs whose titles share
+   * unusual words or phrases, longest first, then the rest by site.
+   * The result doesn't depend on the current order.
+   */
+  function orderBySimilarity(tabs) {
+    const NEAR = 0.18; // least likeness to be neighbours
+    const SAME = 0.5; // as good as the same title
+    const titleOf = titleCleaner(tabs);
+    const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    const title = new Map(tabs.map((t) => [t, titleOf(t)]));
+    const codes = titleCodes(tabs, titleOf);
+    const list = tabs
+      .map((t) => ({ t, title: title.get(t).toLowerCase(), site: domainKey(t.url || t.pendingUrl, "domain"), url: t.url || t.pendingUrl || "", code: codes.get(t) }))
+      .sort((a, b) => cmp(a.title, b.title) || cmp(a.url, b.url) || (a.t.id || 0) - (b.t.id || 0));
+    const n = list.length;
+
+    // Words, and pairs of words that occur more than once, weighted by rarity.
+    const STOP = new Set("a an the and or of to in on at for with from by as is are was be it its this that my your you her his she he we they i me not no how what when who why new all page search results result for".split(" "));
+    const df = new Map();
+    const terms = list.map((x) => {
+      const words = x.title
+        .split(/[^\p{L}\p{N}'’]+/u)
+        // Scripts written without spaces: overlapping pairs of characters.
+        .flatMap((w) => (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(w) && w.length > 2 ? Array.from(w).slice(1).map((c, i) => Array.from(w)[i] + c) : [w]))
+        .filter((w) => w.length > 1);
+      const set = new Set();
+      words.forEach((w, i) => {
+        if (STOP.has(w)) return;
+        if (!/^\p{N}+$/u.test(w) || w.length > 3) set.add(w);
+        const next = words[i + 1];
+        if (next && !STOP.has(next)) set.add(`${w} ${next}`);
+      });
+      for (const w of set) df.set(w, (df.get(w) || 0) + 1);
+      return set;
+    });
+    const postings = new Map();
+    terms.forEach((set, i) => {
+      const weights = [];
+      let sum = 0;
+      for (const w of set) {
+        const pair = w.includes(" ");
+        if (pair && df.get(w) < 2) continue;
+        const v = (pair ? 1.5 : 1) * Math.log((n + 1) / df.get(w));
+        weights.push([w, v]);
+        sum += v * v;
+      }
+      const norm = Math.sqrt(sum) || 1;
+      for (const [w, v] of weights) {
+        if (df.get(w) < 2) continue;
+        if (!postings.has(w)) postings.set(w, []);
+        postings.get(w).push([i, v / norm]);
+      }
+    });
+    const likeness = Array.from({ length: n }, () => new Map());
+    for (const p of postings.values()) {
+      for (let a = 0; a < p.length; a++) {
+        const row = likeness[p[a][0]];
+        for (let b = a + 1; b < p.length; b++) row.set(p[b][0], (row.get(p[b][0]) || 0) + p[a][1] * p[b][1]);
+      }
+    }
+    const edges = [];
+    likeness.forEach((row, i) => row.forEach((s, j) => s >= NEAR && edges.push([s, i, j])));
+    edges.sort((a, b) => b[0] - a[0] || a[1] - b[1] || a[2] - b[2]);
+
+    // Tabs without a code that are nearly the same as one with a code go with it.
+    const follows = new Map();
+    for (const [s, i, j] of edges) {
+      if (s < SAME) break;
+      if (!!list[i].code === !!list[j].code) continue;
+      const [coded, plain] = list[i].code ? [i, j] : [j, i];
+      if (!follows.has(plain)) follows.set(plain, coded);
+    }
+    const out = [];
+    const coded = list.map((_, i) => i).filter((i) => list[i].code);
+    coded.sort((a, b) => cmp(list[a].code.series, list[b].code.series) || list[a].code.number - list[b].code.number || a - b);
+    const followers = new Map();
+    for (const [plain, c] of [...follows].sort((a, b) => a[0] - b[0])) followers.set(c, [...(followers.get(c) || []), plain]);
+    for (const i of coded) out.push(i, ...(followers.get(i) || []));
+
+    // Join the rest end to end, most alike first.
+    const taken = new Set(out);
+    const links = list.map(() => []);
+    const root = list.map((_, i) => i);
+    const find = (i) => {
+      while (root[i] !== i) i = root[i] = root[root[i]];
+      return i;
+    };
+    for (const [, i, j] of edges) {
+      if (taken.has(i) || taken.has(j) || links[i].length > 1 || links[j].length > 1 || find(i) === find(j)) continue;
+      root[find(i)] = find(j);
+      links[i].push(j);
+      links[j].push(i);
+    }
+    const chains = [];
+    const rest = [];
+    for (let i = 0; i < n; i++) {
+      if (taken.has(i) || links[i].length > 1) continue;
+      if (!links[i].length) {
+        rest.push(i);
+        continue;
+      }
+      const chain = [];
+      for (let at = i; at !== undefined; at = links[at].find((x) => !taken.has(x))) {
+        taken.add(at);
+        chain.push(at);
+      }
+      chains.push(chain);
+    }
+    chains.sort((a, b) => b.length - a.length || a[0] - b[0]);
+    rest.sort((a, b) => cmp(list[a].site, list[b].site) || a - b);
+    return [...out, ...chains.flat(), ...rest].map((i) => list[i].t);
+  }
+
   /** Compare two tabs for sorting/rearranging. */
   function makeTabComparator(tabs, opts = {}) {
     const sortBy = opts.sortBy || "domain";
@@ -736,8 +919,12 @@ globalThis.HurtleTabOps ??= (() => {
       }
     }
     const kwInfo = sortBy === "domain-keyword" ? resolveGroupingKeys(tabs, opts) : null;
+    const similar = sortBy === "similar" ? new Map(orderBySimilarity(tabs).map((t, i) => [t, i])) : null;
+    const titleOf = sortBy === "title" ? titleCleaner(tabs) : null;
+    const titles = titleOf && new Map(tabs.map((t) => [t, titleOf(t).toLowerCase()]));
     const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
+    if (similar) return (a, b) => (similar.get(a) - similar.get(b)) * dir;
     return (a, b) => {
       const ua = (a.url || a.pendingUrl || "").toLowerCase();
       const ub = (b.url || b.pendingUrl || "").toLowerCase();
@@ -759,7 +946,7 @@ globalThis.HurtleTabOps ??= (() => {
       } else if (sortBy === "url") {
         res = cmpStr(ua, ub);
       } else if (sortBy === "title") {
-        res = cmpStr((a.title || "").toLowerCase(), (b.title || "").toLowerCase()) || cmpStr(ua, ub);
+        res = cmpStr(titles.get(a), titles.get(b)) || cmpStr(ua, ub);
       } else if (sortBy === "recent") {
         res = (b.lastAccessed || 0) - (a.lastAccessed || 0) || cmpStr(da, db);
       } else if (sortBy === "oldest") {
@@ -869,6 +1056,7 @@ globalThis.HurtleTabOps ??= (() => {
    * Plan sorting tabs (per window, or consolidated into one window). Pinned tabs
    * stay in front. Groups stay whole and in their order, with their tabs sorted
    * inside; the loose tabs are sorted after them (or before: singletonPlacement).
+   * With sortUngroup the groups go, and all tabs are sorted as one list.
    */
   function planSort(tabs, opts = {}) {
     const windowPlans = [];
@@ -876,7 +1064,7 @@ globalThis.HurtleTabOps ??= (() => {
       const groups = new Map();
       const loose = [];
       for (const t of unpinned) {
-        if (!isGrouped(t)) loose.push(t);
+        if (!isGrouped(t) || opts.sortUngroup) loose.push(t);
         else if (groups.has(t.groupId)) groups.get(t.groupId).push(t);
         else groups.set(t.groupId, [t]);
       }
@@ -886,8 +1074,10 @@ globalThis.HurtleTabOps ??= (() => {
       else blocks.push({ tabs: loose });
       windowPlans.push(windowPlan(windowId, pinned.length, blocks, unpinned));
     }
+    const ungroupTabIds = opts.sortUngroup ? windowPlans.flatMap((w) => w.orderedTabs.filter(isGrouped).map((t) => t.id)) : [];
     return {
       windowPlans,
+      ungroupTabIds,
       summary: {
         windowsAffected: windowPlans.filter((w) => w.changed).length,
         movedCount: windowPlans.reduce((s, w) => s + w.moves.length, 0),
@@ -1289,7 +1479,7 @@ globalThis.HurtleTabOps ??= (() => {
     const windowPlans = groupResult?.windowPlans || sortResult?.windowPlans || [];
     const movedCount = windowPlans.reduce((s, w) => s + w.moves.length, 0);
     const groups = groupResult?.groups || [];
-    const ungroupTabIds = ungroupResult?.ungroupTabIds || groupResult?.ungroupTabIds || [];
+    const ungroupTabIds = ungroupResult?.ungroupTabIds || groupResult?.ungroupTabIds || sortResult?.ungroupTabIds || [];
     const toDiscard = discardResult?.toDiscard || [];
 
     warnings.push(...closeWarnings(toClose));
@@ -1562,6 +1752,9 @@ globalThis.HurtleTabOps ??= (() => {
     planSort,
     planGroups,
     planAutoGroup,
+    titleCleaner,
+    titleCodes,
+    orderBySimilarity,
     realTabs,
     windowsShareTabs,
     groupingOptions,

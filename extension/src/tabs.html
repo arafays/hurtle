@@ -216,11 +216,12 @@
               <div class="field">
                 <label for="optSortBy">Sort tabs by</label>
                 <select id="optSortBy">
+                  <option value="similar">Similar titles together</option>
                   <option value="domain">Domain (A–Z), then URL</option>
                   <option value="domain-keyword">Domain + keyword (similar together)</option>
                   <option value="domain-count">Biggest domains first</option>
                   <option value="url">Full URL</option>
-                  <option value="title">Tab title</option>
+                  <option value="title">Title (A–Z)</option>
                   <option value="recent">Last accessed (newest)</option>
                   <option value="oldest">Last accessed (oldest)</option>
                 </select>
@@ -233,7 +234,8 @@
                 </select>
               </div>
             </div>
-            <p class="hint-sm">Groups stay together: tabs are sorted inside them, then the rest.</p>
+            <p class="hint-sm" id="sortHint"></p>
+            <label class="chk"><input type="checkbox" id="optSortUngroup" /> Remove groups first</label>
             <div class="wb-cta">
               <button type="button" class="primary" id="btnSortNow">Sort tabs</button>
               <button type="button" id="btnDrySort">Preview</button>
@@ -266,6 +268,7 @@
                     <option value="url">URL (A–Z)</option>
                     <option value="domain">Domain (A–Z), then URL</option>
                     <option value="title">Title (A–Z)</option>
+                    <option value="similar">Similar titles together</option>
                     <option value="recent">Most recent first</option>
                     <option value="keep">Current order</option>
                   </select>

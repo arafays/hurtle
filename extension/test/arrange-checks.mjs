@@ -7,7 +7,7 @@ export async function arrangeChecks({ run, site, check, until, sleep, oneStrip =
   const reset = async (opts = {}) => {
     await run(`
       await api.storage.local.set({ tabMgrOpts: ${JSON.stringify({ autoCloseDups: false, collapseGroups: false, ...opts })} });
-      state.opts = { ...DEFAULT_OPTS, ...${JSON.stringify({ collapseGroups: false, ...opts })} };
+      state.opts = { ...DEFAULT_OPTS, sortBy: "domain", ...${JSON.stringify({ collapseGroups: false, ...opts })} };
       for (const w of await api.windows.getAll({})) if (w.id !== state.selfWindowId) await api.windows.remove(w.id);
       const rest = (await api.tabs.query({})).filter(t => t.id !== state.selfTabId).map(t => t.id);
       if (rest.length) await api.tabs.remove(rest);`);
@@ -68,6 +68,12 @@ export async function arrangeChecks({ run, site, check, until, sleep, oneStrip =
   const sorted = await act("btnSortNow");
   same(sorted.replace(" *", ""), "here: a1[Mine/red] b1[Mine/red] a2 a3 d1 d2 | other: c1 c2", "sort keeps the group whole and sorts inside it");
   same(await undo(), start, "undo puts the order back");
+
+  await run(`state.opts.sortUngroup = true; return null;`);
+  const flat = await act("btnSortNow");
+  same(flat.replace(" *", ""), "here: a1 a2 a3 b1 d1 d2 | other: c1 c2", "sort without groups");
+  same(await undo(), start, "undo brings the groups back too");
+  await run(`state.opts.sortUngroup = false; return null;`);
 
   const grouped = await act("btnGroupNow");
   check(/a1\[Mine\/red\]/.test(grouped) && /b1\[Mine\/red\]/.test(grouped) && /a2\[a\.localhost\/\w+\] a3\[a\.localhost/.test(grouped) && (oneStrip || /other: c1\[c\.localhost\/\w+\] c2\[c\.localhost/.test(grouped)), `grouping keeps "Mine" and each window's tabs: ${grouped}`);
@@ -163,6 +169,16 @@ export async function arrangeChecks({ run, site, check, until, sleep, oneStrip =
     i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); return null;`);
   await until(async () => (await strip()).includes("a2[Docs/"), 3000, "the new name");
   check(true, "rename a group in its header");
+
+  // Similar titles: codes in order across sites, the rest after them.
+  await reset({ sortBy: "similar" });
+  await setup([site("d", "/XYZ-303"), site("a", "/plain"), site("b", "/XYZ-202"), site("a", "/XYZ-101"), site("b", "/other"), site("a", "/ABC-900")]);
+  await loaded(6);
+  await run(`state.opts.sortUngroup = true; await loadTabs(); return null;`);
+  const jumbled = await strip();
+  const similar = await act("btnSortNow");
+  check(similar.replace(" *", "").startsWith("here: aABC-900 aXYZ-101 bXYZ-202 dXYZ-303 "), `similar titles end up side by side: ${similar}`);
+  same(await undo(), jumbled, "undo that sort");
 
   // Auto-group new tabs.
   await reset({ autoGroup: true });

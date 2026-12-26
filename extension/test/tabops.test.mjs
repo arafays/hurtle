@@ -502,6 +502,49 @@ test("realTabs counts a page once across Zen's windows, and changes nothing else
   assert.deepEqual(Ops.planGroups(Ops.realTabs(zen, 1), { onlyWindowId: 1 }).windowPlans.map((w) => w.windowId), [1]);
 });
 
+test("titles are cleaned of sleep marks, counts and site names", () => {
+  const tabs = [
+    mkTab(1, "https://www.vid.com/1", { title: "💤 (3) A cat - VID.com" }),
+    mkTab(2, "https://x.org/1", { title: "Notes - part two" }),
+    ...[3, 4, 5].map((i) => mkTab(i, `https://q.net/${i}`, { title: `Song ${i} | The Tube` })),
+  ];
+  const clean = Ops.titleCleaner(tabs);
+  assert.deepEqual(tabs.map(clean), ["A cat", "Notes - part two", "Song 3", "Song 4", "Song 5"]);
+  // So sleeping tabs sort among the others.
+  const [w] = Ops.planSort([mkTab(1, "https://a.com/", { title: "💤 Beta" }), mkTab(2, "https://b.com/", { title: "Alpha" }), mkTab(3, "https://c.com/", { title: "Gamma" })], { sortBy: "title" }).windowPlans;
+  assert.deepEqual(w.orderedTabIds, [2, 1, 3]);
+});
+
+test("similar titles: codes in order, then shared phrases, then by site", () => {
+  const mk = (id, url, title) => mkTab(id, url, { title, index: id });
+  const tabs = [
+    mk(1, "https://news.com/a", "Zebra crossing rules"),
+    mk(2, "https://one.com/x", "💤 [ABC-200] Second part of the story"),
+    mk(3, "https://two.com/r", "Ana Lopez interview - Two"),
+    mk(4, "https://three.com/abc-045-full", "Something else entirely"),
+    mk(5, "https://two.com/s", "ABC-200 at another site"),
+    mk(6, "https://four.com/", "Best of Ana Lopez"),
+    mk(7, "https://five.com/hair-32839", "Curly styles"),
+    mk(8, "https://five.com/2", "XY-101 manual"),
+    mk(9, "https://alpha.com/", "Weather"),
+  ];
+  const ids = Ops.orderBySimilarity(tabs).map((t) => t.id);
+  assert.deepEqual(ids.slice(0, 4), [4, 2, 5, 8]); // 4 has its code in the address only; hair-32839 is none
+  assert.equal(Math.abs(ids.indexOf(3) - ids.indexOf(6)), 1);
+  assert.deepEqual(ids.slice(6), [9, 7, 1]);
+  // Sorting again changes nothing, whatever the order it starts from.
+  assert.deepEqual(Ops.orderBySimilarity([...tabs].reverse()).map((t) => t.id), ids);
+});
+
+test("sorting can remove the groups first", () => {
+  const tabs = [mkTab(1, "https://c.com/", { index: 0, groupId: 5 }), mkTab(2, "https://b.com/", { index: 1 }), mkTab(3, "https://a.com/", { index: 2, groupId: 6 })];
+  const r = Ops.planPipeline(tabs, { sort: true }, { sortBy: "domain", sortUngroup: true });
+  assert.deepEqual(r.windowPlans[0].blocks, [{ tabIds: [3, 2, 1] }]);
+  assert.deepEqual(r.ungroupTabIds.sort(), [1, 3]);
+  // In order already, but still grouped: something to do.
+  assert.equal(Ops.planPipeline([tabs[2]], { sort: true }, { sortUngroup: true }).summary.hasChanges, true);
+});
+
 test("planAutoGroup joins a matching group, or starts one with loose siblings", () => {
   const tabs = [
     mkTab(1, "https://a.com/1", { groupId: 5 }),

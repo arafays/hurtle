@@ -1,8 +1,8 @@
 /* Full-viewport Tab Manager workbench — reuses popup.css tokens & light/dark scheme. */
 :root {
   --surface-2: #eef0f4;
-  --btn-primary: #0284c7;
-  --btn-primary-hover: #0369a1;
+  --btn-primary: #0369a1;
+  --btn-primary-hover: #075985;
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --bad-soft: color-mix(in srgb, var(--bad) 12%, transparent);
   --ok-soft: color-mix(in srgb, var(--ok) 12%, transparent);
@@ -19,8 +19,19 @@
   --tg-red: #dc2626;
   --tg-grey: #6b7280;
 }
+/* Darker than the popup's: this page also puts them on tinted backgrounds (4.5:1 for text). */
+@media (prefers-color-scheme: light) {
+  :root {
+    --accent: #0369a1;
+    --muted: #59616e;
+    --ok: #166534;
+    --bad: #b91c1c;
+    --warn: #92400e;
+  }
+}
 @media (prefers-color-scheme: dark) {
   :root {
+    --bad: #f87171;
     --surface-2: #20242d;
     --warn: #f59e0b;
     --tg-blue: #60a5fa;
@@ -80,7 +91,7 @@ body.tabs-app button.primary { background: var(--btn-primary); border-color: var
 body.tabs-app button.primary:hover:not(:disabled) { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); color: #fff; }
 body.tabs-app button.danger { border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); color: var(--bad); }
 body.tabs-app button.danger:hover:not(:disabled) { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
-body.tabs-app button.danger-fill { background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 500; }
+body.tabs-app button.danger-fill { background: #b91c1c; border-color: #b91c1c; color: #fff; font-weight: 500; }
 body.tabs-app button.danger-fill:hover:not(:disabled) { color: #fff; filter: brightness(1.08); }
 body.tabs-app button.small, label.file-btn.small { padding: 3px 8px; font-size: 12px; }
 body.tabs-app button.icon-btn { width: 26px; height: 26px; padding: 0; border-color: transparent; color: var(--muted); }
@@ -484,7 +495,7 @@ details.adv {
 details.adv summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); user-select: none; }
 details.adv[open] summary { margin-bottom: 8px; color: var(--fg); }
 details.adv > :not(summary) + :not(summary) { margin-top: 8px; }
-.hint-xs { font-size: 11px; color: var(--muted); line-height: 1.35; }
+.hint-xs { font-size: 12px; color: var(--muted); line-height: 1.35; }
 .hint-xs code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; padding: 0 3px; border-radius: 3px; background: var(--bg); border: 1px solid var(--border); }
 
 .subhead { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
