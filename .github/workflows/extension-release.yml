@@ -120,7 +120,7 @@ jobs:
           files: dist/*
           body_path: ${{ runner.temp }}/notes.md
           generate_release_notes: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(needs.prepare.outputs.version, '-') }} # not the tag: "ext-v" has a dash
           make_latest: false # "latest" stays the newest app release
 
   # Installed copies of the unlisted Firefox add-on update themselves from
@@ -129,7 +129,7 @@ jobs:
   firefox-update:
     name: Firefox update manifest
     needs: [prepare, publish]
-    if: startsWith(github.ref, 'refs/tags/ext-v') && !contains(github.ref_name, '-')
+    if: startsWith(github.ref, 'refs/tags/ext-v') && !contains(needs.prepare.outputs.version, '-')
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     permissions:

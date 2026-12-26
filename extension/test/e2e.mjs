@@ -18,6 +18,9 @@ import { join, resolve } from "node:path";
 const root = resolve(import.meta.dirname, "../..");
 const ext = join(root, "extension/dist/chrome");
 const chromeId = readFileSync(join(root, "extension/chrome-id.txt"), "utf8").trim();
+for (const bin of ["hurtle", "hurtle-host", "examples/seed"]) {
+  if (!existsSync(join(root, "target/debug", bin))) throw new Error(`target/debug/${bin} is missing: run \`mise run ext:e2e\`, which builds it`);
+}
 const work = mkdtempSync(join(tmpdir(), "hurtle-e2e-"));
 const profile = join(work, "profile");
 const data = join(work, "data");
